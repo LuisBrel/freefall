@@ -198,8 +198,12 @@ def test_failed_open_cancels_the_replan_watcher():
 
     async def go():
         result = await brain.run("test")  # run() reports, not raises
-        await asyncio.sleep(0)  # let any cancelled task finish unwinding
-        watchers = [t for t in asyncio.all_tasks() if t.get_name() != "MainThread"]
+        me = asyncio.current_task()
+        for _ in range(20):  # let cancelled tasks finish unwinding
+            watchers = [t for t in asyncio.all_tasks() if t is not me]
+            if not watchers:
+                break
+            await asyncio.sleep(0.01)
         return result, watchers
 
     result, watchers = asyncio.run(go())
