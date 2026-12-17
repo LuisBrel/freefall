@@ -191,8 +191,11 @@ final class AppState: ObservableObject {
     /// vendor's saved URL (when set). Changing it restarts that brain.
     var brainBaseURLs: [String: String] {
         let vendor = BrainLaunch.provider(named: provider).vendor
-        guard let url = effectiveBaseURL(vendor: vendor), baseURLByVendor[vendor] != nil else { return [:] }
-        return [vendor: url]
+        // Only a non-empty trimmed in-app value is an override; a
+        // whitespace-only stored value must not leak the env/config URL
+        // in as if it were the app's choice.
+        guard let saved = baseURLByVendor[vendor]?.trimmingCharacters(in: .whitespacesAndNewlines), !saved.isEmpty else { return [:] }
+        return [vendor: saved]
     }
     @Published var driveConsent: Bool { didSet { defaults.set(driveConsent, forKey: "driveConsent"); if !driveConsent && mode == .drive { mode = .background } } }
 
