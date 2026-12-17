@@ -182,23 +182,40 @@ final class AppState: ObservableObject {
     /// The URL the fields show: the app's saved value, else what the brain
     /// would read today (environment, then config file), else nil.
     func effectiveBaseURL(vendor: String) -> String? {
-        if let saved = baseURLByVendor[vendor], !saved.isEmpty { return saved }
+        // Trimmed: a whitespace-only saved value (legacy/hand-edited) counts
+        // as unset, never as a server address.
+        if let saved = baseURLByVendor[vendor]?.trimmingCharacters(in: .whitespacesAndNewlines), !saved.isEmpty { return saved }
         return brainBaseURL(vendor: vendor)
     }
     /// Base-URL overrides handed to the brain this app starts: the selected
     /// vendor's saved URL (when set). Changing it restarts that brain.
     var brainBaseURLs: [String: String] {
         let vendor = BrainLaunch.provider(named: provider).vendor
-        guard let url = baseURLByVendor[vendor], !url.isEmpty else { return [:] }
+        guard let url = effectiveBaseURL(vendor: vendor), baseURLByVendor[vendor] != nil else { return [:] }
         return [vendor: url]
     }
     @Published var driveConsent: Bool { didSet { defaults.set(driveConsent, forKey: "driveConsent"); if !driveConsent && mode == .drive { mode = .background } } }
 
-    /// One tap on Drive in the mode picker: grant consent and select Drive
-    /// together, then reconnect so the session gets the new mode. Replaces
-    /// the old silent downgrade (Drive greyed out, effectiveMode fell back
-    /// to Background) that left users thinking Drive was broken.
+    /// True while the first-grant Drive confirmation is on screen.
+    @Published var driveConfirmPending = false
+
+    /// Tap on Drive in the mode picker. Drive moves the real mouse and
+    /// keyboard, so the *first* grant (consent currently off) asks once
+    /// via `driveConfirmPending`; after that, one tap selects Drive and
+    /// reconnects so the session gets the new mode. Replaces the old
+    /// silent downgrade (Drive greyed out, effectiveMode fell back to
+    /// Background) that left users thinking Drive was broken.
     func allowDriveAndSelect() {
+        if !driveConsent {
+            driveConfirmPending = true
+            return
+        }
+        selectDrive()
+    }
+
+    /// The confirmation's affirmative answer (and the already-consented tap).
+    func selectDrive() {
+        driveConfirmPending = false
         driveConsent = true
         mode = .drive
         if session == nil || status != .connected { connect() }
@@ -630,7 +647,10 @@ final class AppState: ObservableObject {
                               openAIKey: KeychainStore.has(account: "OPENAI_API_KEY"), localBaseURL: localBaseURL,
                               voiceLocal: voiceStaysLocal, decider: deciderSpec,
                               brainSpecs: brainReportsSpecs,
-                              baseURL: { self.brainBaseURL(vendor: $0) })
+                              // The brain will read the in-app Server URL
+                              // first, so disclosure must resolve through it
+                              // too — never env/config alone.
+                              baseURL: { self.effectiveBaseURL(vendor: $0) })
     }
 
     /// Where the Local model runs, as the brain will read it: Ollama for the
@@ -1664,19 +1684,34 @@ final class PermissionsModel: ObservableObject {
         timer?.invalidate()
         timer = nil
     }
+    private let refreshQueue = DispatchQueue(label: "ai.freefall.permissions")
+    private var refreshInFlight = false
+    private let refreshLock = NSLock()
+
     func refresh() {
         // Read off-main, publish on-main only when something changed: the
         // TCC checks can block briefly, and while the user is in System
         // Settings the main queue is busy tracking — a main-queue read
         // there can stall or coalesce, leaving the row stale ("Not yet")
         // after authorization instead of turning green and advancing.
-        let nextScreen = CGPreflightScreenCaptureAccess()
-        let nextAccessibility = AXIsProcessTrusted()
-        guard nextScreen != screen || nextAccessibility != accessibility else { return }
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.screen = nextScreen
-            self.accessibility = nextAccessibility
+        // The timer fires on main, so this dispatches the read itself;
+        // @Published storage is only touched on main, in the publish block.
+        refreshLock.lock()
+        if refreshInFlight { refreshLock.unlock(); return }
+        refreshInFlight = true
+        refreshLock.unlock()
+        refreshQueue.async { [weak self] in
+            let nextScreen = CGPreflightScreenCaptureAccess()
+            let nextAccessibility = AXIsProcessTrusted()
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.refreshLock.lock()
+                self.refreshInFlight = false
+                self.refreshLock.unlock()
+                guard nextScreen != self.screen || nextAccessibility != self.accessibility else { return }
+                self.screen = nextScreen
+                self.accessibility = nextAccessibility
+            }
         }
     }
     /// This app's grants as `InputReadiness` reads them (no prompt).

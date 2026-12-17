@@ -69,6 +69,20 @@ import Testing
         #expect(state.liveDetail == nil)
     }
 
+    /// Drive's first grant asks once (real mouse/keyboard); after consent,
+    /// one tap selects Drive immediately.
+    @Test func driveFirstGrantAsksOnceThenSelectsImmediately() {
+        let state = onboardingState()
+        #expect(!state.driveConsent)
+        state.allowDriveAndSelect()
+        #expect(state.driveConfirmPending && !state.driveConsent && state.mode != .drive)
+        state.selectDrive()  // the confirmation's affirmative answer
+        #expect(state.driveConsent && state.mode == .drive && !state.driveConfirmPending)
+        state.mode = .background
+        state.allowDriveAndSelect()  // already consented: no second ask
+        #expect(state.mode == .drive && !state.driveConfirmPending)
+    }
+
     @Test func onboardingSaysASpeechModelKeepsLiveOff() {
         let state = onboardingState()
         #expect(!OnboardingView(state: state, flow: .walked(to: .voice)).speechNote.contains("Live"))

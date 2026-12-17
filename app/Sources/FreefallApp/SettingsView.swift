@@ -79,6 +79,16 @@ struct SettingsView: View {
             Section(header: FormHeader("Behaviour")) {
                 LabeledContent("Input mode") {
                     ModeSegments(mode: $state.mode, driveAllowed: state.driveConsent, onRequestDrive: { state.allowDriveAndSelect() }).frame(width: 320)
+                        .confirmationDialog(
+                            "Allow Drive mode?",
+                            isPresented: $state.driveConfirmPending,
+                            titleVisibility: .visible
+                        ) {
+                            Button("Allow Drive") { state.selectDrive() }
+                            Button("Cancel", role: .cancel) { state.driveConfirmPending = false }
+                        } message: {
+                            Text("Drive uses your real mouse and keyboard. Press Esc twice to stop.")
+                        }
                 }
                 VStack(alignment: .leading, spacing: 2) {
                     HStack {

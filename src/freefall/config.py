@@ -320,7 +320,9 @@ class Config:
     # storage
     runs_dir: str = "runs"
     log_sessions: bool = False  # serve: write one JSONL timing log per app session to runs_dir
-    data_dir: str = str(_canonical_home() / ".freefall")
+    # default_factory, not a plain default: _canonical_home() must run at
+    # construction so FREEFALL_HOME set after import (tests) still applies.
+    data_dir: str = field(default_factory=lambda: str(_canonical_home() / ".freefall"))
     # Per-app notes (data_dir/app-notes.json, `freefall notes`): sent to the
     # model only for the app they are written for. False: never sent. A
     # client can turn them off per session (session.create `app_notes: false`).

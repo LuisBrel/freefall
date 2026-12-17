@@ -7,7 +7,9 @@ only: a non-loopback base URL is refused before any connection (the same
 rule as `whisper-local`). Text only, like `nemotron`: frames are never sent,
 so a screenshot-only question fails and the safety gate keeps its offline
 floor. A malformed reply raises MalformedDecision (fail closed: the gate
-asks); an unreachable server is a failed decider like any other backend.
+asks). An unreachable server (transport error) falls back per-call to the
+`local` heuristic decider (see `_FallbackDecider`) and logs the downgrade;
+the configured name is kept so logs show which decider was configured.
 No key is sent or read, and errors never echo the reply body or the URL.
 
 `noul` note: Laya's Jev-shaped answers carry `{"type": "noul", "noul": p}`
@@ -15,6 +17,7 @@ where p is P(true) (semantic option order [false, true]) — exactly what
 `jev.systemone_answers` already maps to Freefall's predicate probability.
 """
 
+import logging
 from time import perf_counter
 from urllib.parse import urlsplit
 
@@ -90,7 +93,14 @@ class _FallbackDecider:
     async def decide(self, questions, *, text="", images=(), state=None):
         try:
             return await self.primary.decide(questions, text=text, images=images, state=state)
-        except httpx.TransportError:
+        except httpx.TransportError as exc:
+            # Never silent: the downgrade is visible in the brain log with
+            # the failure class (never the URL or reply body).
+            logging.getLogger("freefall.decider").warning(
+                "http decider %s unreachable (%s); answering with local heuristics this call",
+                self.name,
+                type(exc).__name__,
+            )
             return await self.fallback.decide(questions, text=text, images=images, state=state)
 
 

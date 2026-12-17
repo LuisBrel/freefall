@@ -43,14 +43,18 @@ struct ModeSegments: View {
         HStack(spacing: 2) {
             ForEach(InputMode.allCases, id: \.self) { m in
                 let needsConsent = m == .drive && !driveAllowed
+                // No handler wired: Drive stays visibly disabled instead of
+                // looking tappable and doing nothing.
+                let deadTap = needsConsent && onRequestDrive == nil
                 Button {
+                    if deadTap { return }
                     if needsConsent {
-                        if let onRequestDrive { onRequestDrive() }
+                        onRequestDrive?()
                     } else { mode = m }
                 } label: {
                     Text(m.title)
                         .font(.system(size: 12, weight: mode == m ? .semibold : .regular))
-                        .foregroundStyle(P.ink)
+                        .foregroundStyle(deadTap ? P.ink3 : P.ink)
                         .frame(maxWidth: .infinity)
                         .frame(height: 24)
                         .background {
@@ -62,7 +66,7 @@ struct ModeSegments: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help(needsConsent ? "Drive uses your real mouse and keyboard. Tap to allow it." : m.note)
+                .help(deadTap ? "Turn on Allow Drive mode in Settings first" : needsConsent ? "Drive uses your real mouse and keyboard. Tap to allow it." : m.note)
                 .accessibilityLabel(m.title)
                 .accessibilityAddTraits(mode == m ? .isSelected : [])
             }

@@ -250,6 +250,16 @@ struct PopoverView: View {
         VStack(alignment: .leading, spacing: 7) {
             liveToggle.padding(.bottom, 3)
             ModeSegments(mode: $state.mode, driveAllowed: state.driveConsent, onRequestDrive: { state.allowDriveAndSelect() })
+                .confirmationDialog(
+                    "Allow Drive mode?",
+                    isPresented: $state.driveConfirmPending,
+                    titleVisibility: .visible
+                ) {
+                    Button("Allow Drive") { state.selectDrive() }
+                    Button("Cancel", role: .cancel) { state.driveConfirmPending = false }
+                } message: {
+                    Text("Drive uses your real mouse and keyboard. Press Esc twice to stop.")
+                }
             Text(BrainLaunch.provider(named: state.provider).scripted && state.mode != .guide
                  ? "The Demo model always runs as a dry run (or Guide): it plans and clicks nothing."
                  : state.mode.note).font(T.callout).foregroundStyle(P.ink2)
