@@ -1,5 +1,7 @@
 """~/.freefall holds the brain's control socket, so it must stay private (0700)."""
 
+import ntpath
+
 import pytest
 
 from freefall.server import socket_path
@@ -15,6 +17,7 @@ def home(tmp_path, monkeypatch):
     # socket_path resolves home via config._canonical_home (passwd db,
     # never $HOME), so tests point it at tmp_path with FREEFALL_HOME.
     monkeypatch.setenv("FREEFALL_HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
     return tmp_path
 
 
@@ -24,6 +27,8 @@ def test_task_store_creates_a_private_data_dir(home):
 
 
 def test_cli_then_brain_works_on_a_fresh_home(home):
+    # Check Windows home resolution even on POSIX runners.
+    assert ntpath.expanduser("~") == str(home)
     TaskStore(home / ".freefall" / "tasks.sqlite").close()
     # Short hashed name (AF_UNIX paths cap at ~104 bytes); the long
     # "control-<port>.sock" name only fit shallow homes.
