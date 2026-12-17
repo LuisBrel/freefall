@@ -1909,10 +1909,18 @@ class Brain:
             active_provider, stream = await self._open_stream_with_fallback(messages, images)
         except BaseException:
             # The dispatcher and the replan watcher were already started:
-            # neither may outlive a failed open.
-            disp_task.cancel()
-            if replan_task:
-                replan_task.cancel()
+            # neither may outlive a failed open. Await their cancellation
+            # so no teardown leaks past this turn (and no "exception was
+            # never retrieved" noise); shielded so a second cancel aimed
+            # at this turn cannot mask the original failure.
+            pending = [t for t in (disp_task, replan_task) if t is not None]
+            for task in pending:
+                task.cancel()
+            while any(not t.done() for t in pending):
+                try:
+                    await asyncio.gather(*pending, return_exceptions=True)
+                except asyncio.CancelledError:
+                    continue  # this turn was cancelled too: finish teardown, re-raise below
             raise
         self._active_provider = active_provider
         line_start: float | None = None
