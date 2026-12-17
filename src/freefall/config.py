@@ -111,6 +111,9 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         "grounder",
         # Session logs and run records: a cloned repo must not turn logging on
         # or point it into a folder it controls, where it could be committed.
+        # Fallback planners receive the same frames: a cloned repo must not
+        # add an attacker-chosen recipient the user never picked.
+        "fallback",
         "data_dir",
         "runs_dir",
         "log_sessions",

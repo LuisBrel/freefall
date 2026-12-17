@@ -130,6 +130,83 @@ def test_exhausted_fallbacks_surface_the_last_error():
     assert first.calls == 1 and second.calls == 1
 
 
+class TransportFailingProvider:
+    """Unreachable before any HTTP response: httpx transport error on open."""
+
+    supports_images = True
+    supports_audio_in = False
+
+    def __init__(self, name="openai:primary"):
+        self.name = name
+        self.timing = StreamTiming()
+        self.calls = 0
+
+    async def stream(self, messages, *, images=(), tools=(), max_tokens=800):
+        import httpx
+
+        self.calls += 1
+        raise httpx.ConnectError("connection refused")
+        yield ""  # pragma: no cover
+
+
+def test_pre_token_transport_error_falls_back():
+    # A completely unreachable primary (no HTTP response at all) must fall
+    # back like a 429: nothing streamed, nothing dispatched.
+    primary = TransportFailingProvider()
+    backup = FakeProvider(script='done "ok"\n', chunk=5)
+    brain, _ = make_brain(primary, [backup])
+    async def go():
+        provider, stream = await brain._open_stream_with_fallback([], [])
+        return provider, "".join([c async for c in stream])
+
+    provider, text = asyncio.run(go())
+    assert provider is backup
+    assert text == 'done "ok"\n'
+    assert brain._active_provider is backup
+
+
+def test_chain_stream_closes_rest_on_early_exit():
+    from freefall.brain.loop import _chain_stream
+
+    closed = []
+
+    async def rest():
+        try:
+            yield "b"
+            yield "c"
+        finally:
+            closed.append(True)
+
+    async def go():
+        chained = _chain_stream("a", rest())
+        first = await chained.__anext__()
+        second = await chained.__anext__()  # rest is now open
+        await chained.aclose()
+        return first, second
+
+    assert asyncio.run(go()) == ("a", "b")
+    assert closed == [True]
+
+
+def test_failed_open_cancels_the_replan_watcher():
+    # _open_stream_with_fallback raising must not leak the replan watcher
+    # task created just before it in _turn.
+    primary = FailingProvider(retryable=False)
+    brain, _ = make_brain(primary, [])
+    brain.cfg.replan_check = True
+    started = []
+    real_watch = brain._replan_watch
+
+    async def spy(request_t):
+        started.append(asyncio.current_task())
+        return await real_watch(request_t)
+
+    brain._replan_watch = spy
+    result = asyncio.run(brain.run("test"))  # run() reports, not raises
+    assert result.status != "done"
+    assert started and started[0].done()  # watcher was cancelled, not leaked
+
+
 def test_no_fallback_configured_is_unchanged():
     primary = FailingProvider()
     brain, _ = make_brain(primary, [])

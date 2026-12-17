@@ -368,10 +368,29 @@ async def _single_stream(items):
         yield item
 
 
+def _is_pre_token_transport(exc: BaseException) -> bool:
+    """True for a transport failure before any token (unreachable/timeout/
+    dropped connection). Imported here, like providers.base._network: the
+    loop must not pay httpx import cost on paths that never open a stream."""
+    import httpx
+
+    return isinstance(exc, httpx.TransportError)
+
+
 async def _chain_stream(first, rest):
-    yield first
-    async for chunk in rest:
-        yield chunk
+    try:
+        yield first
+        async for chunk in rest:
+            yield chunk
+    finally:
+        # Early exit (stop, denial, done): close the underlying stream so
+        # its HTTP connection returns to the pool instead of leaking to GC.
+        aclose = getattr(rest, "aclose", None)
+        if aclose is not None:
+            try:
+                await aclose()
+            except Exception:
+                pass
 
 
 class Brain:
@@ -1734,6 +1753,7 @@ class Brain:
         providers = [self.provider, *self.fallback_providers]
         last_error: Exception | None = None
         for i, provider in enumerate(providers):
+            self._active_provider = provider  # failed_model names the attempt that failed
             try:
                 stream = provider.stream(messages, images=images, max_tokens=self.cfg.max_tokens)
                 # Prime: pull the first chunk so a 429/5xx raised on open
@@ -1744,7 +1764,13 @@ class Brain:
             except Exception as exc:
                 from ..providers.base import ProviderError
 
-                retryable = isinstance(exc, ProviderError) and getattr(exc, "retryable", False)
+                # Pre-token transport failures (unreachable primary) retry on
+                # the next provider exactly like a 429/5xx: nothing streamed,
+                # nothing dispatched. CancelledError is BaseException, never
+                # caught here.
+                retryable = (
+                    isinstance(exc, ProviderError) and getattr(exc, "retryable", False)
+                ) or _is_pre_token_transport(exc)
                 if not retryable or i == len(providers) - 1:
                     raise
                 last_error = exc
@@ -1879,7 +1905,12 @@ class Brain:
         replan = self.cfg.replan_check if self.cfg.replan_check is not None else not self.cfg.dry_run
         if replan and not self.cfg.guide:
             replan_task = asyncio.create_task(self._replan_watch(request_t))
-        active_provider, stream = await self._open_stream_with_fallback(messages, images)
+        try:
+            active_provider, stream = await self._open_stream_with_fallback(messages, images)
+        except BaseException:
+            if replan_task:
+                replan_task.cancel()
+            raise
         self._active_provider = active_provider
         line_start: float | None = None
         stopped = False
