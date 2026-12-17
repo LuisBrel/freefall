@@ -139,8 +139,46 @@ def test_apply_parameters_skips_blanks_spaces_and_secrets():
     # A non-search field has no portable type form: confirmed or not, handoff.
     assert apply_parameters(teaching, {"amount": "99.00"}, events=events).routine.steps[0].action == "plan"
     # A numeric value is not a plain search term (Step.read rule): handoff.
-    numeric = convert(
-        [{"kind": "type", "text": "42.50", "element": {"role": "AXSearchField", "title": "Search amounts"}}],
-        request="submit the expense", target="FixtureApp",
+    numeric_events = [
+        {"kind": "type", "text": "42.50", "element": {"role": "AXSearchField", "title": "Search amounts"}}
+    ]
+    numeric = convert(numeric_events, request="submit the expense", target="FixtureApp")
+    assert (
+        apply_parameters(numeric, {"search amounts": "99.00"}, events=numeric_events).routine.steps[0].action == "plan"
     )
-    assert apply_parameters(numeric, {"search amounts": "99.00"}, events=None).routine.steps[0].action == "plan"
+
+
+def test_skipped_parameter_value_never_reaches_the_request():
+    # A confirmed value for a non-search field stays a handoff AND its
+    # value must not leak into routine.request (planner prompt).
+    from freefall.tasks.teach import apply_parameters, convert
+
+    events = [{"kind": "type", "text": "42.50", "element": {"role": "AXTextField", "title": "Amount"}}]
+    teaching = convert(events, request="submit the expense", target="FixtureApp")
+    applied = apply_parameters(teaching, {"amount": "99.00"}, events=events)
+    assert applied.routine.steps[0].action == "plan"
+    assert "99.00" not in applied.routine.request
+
+
+def test_event_from_another_app_becomes_a_handoff():
+    from freefall.tasks.teach import convert
+
+    events = [
+        {"kind": "click", "app": "OtherApp", "element": {"role": "AXButton", "title": "OK"}},
+        {"kind": "click", "app": "FixtureApp", "element": {"role": "AXButton", "title": "Go"}},
+    ]
+    teaching = convert(events, request="do the thing", target="FixtureApp")
+    assert teaching.routine is not None
+    assert teaching.routine.steps[0].action == "plan"
+    assert teaching.routine.steps[1].action == "press"
+
+
+def test_plain_word_in_non_search_field_does_not_drop_the_routine():
+    # Regression: Step(type) on a non-search field made Routine.read fail
+    # and dropped the whole teaching; it must hand off instead.
+    from freefall.tasks.teach import convert
+
+    events = [{"kind": "type", "text": "expense", "element": {"role": "AXTextField", "title": "Notes"}}]
+    teaching = convert(events, request="submit the expense", target="FixtureApp")
+    assert teaching.routine is not None
+    assert teaching.routine.steps[0].action == "plan"

@@ -139,6 +139,16 @@ def convert(
         if not isinstance(event, dict):
             steps.append(Step("plan"))
             continue
+        # An event from another app does not belong to this routine: hand
+        # off instead of recording steps against the wrong target.
+        event_app = event.get("app")
+        if (
+            isinstance(event_app, str)
+            and event_app.strip()
+            and event_app.strip().casefold() != target.strip().casefold()
+        ):
+            steps.append(Step("plan"))
+            continue
         kind = str(event.get("kind") or "")
         el = _element(event)
         label = ""
@@ -193,8 +203,13 @@ def convert(
                 word = _word(request, request_words.index(text) + 1) if text in request_words else None
             except ValueError:
                 word = None
-            if word is not None:
+            if word is not None and _search_field(el):
                 steps.append(Step("type", role, label, request_words.index(text) + 1))
+            elif word is not None:
+                # A plain request word typed into a non-search field has no
+                # portable type form (Step.read refuses it and would drop
+                # the whole routine): hand off instead.
+                steps.append(Step("plan"))
             else:
                 name = _param_name(label, taken)
                 parameters.append(Parameter(name, label, len(steps)))
@@ -254,39 +269,48 @@ def apply_parameters(
         if not isinstance(value, str):
             continue
         value = value.strip()
-        if not value or " " in value or not _public_line(value, 40):
+        if not value or any(c.isspace() for c in value) or not _public_line(value, 40):
             continue
         if any(SENSITIVE_FIELD.search(r) for r in readings(value)):
             continue
-        words.append(value)
-        word_index = len(words)
         if not (0 <= param.step_index < len(steps)):
             continue
         step = steps[param.step_index]
         if step.action != "plan":
             continue
         # Role: the parameter's step is a plan handoff without one, so
-        # recover it from the matching recorded event (same position in
-        # the log conversion that produced this teaching). Without a log
-        # (or a non-actionable role) the step stays a handoff.
+        # recover it from the matching recorded event. Conversion appends
+        # exactly one step per event, so step_index indexes the log too;
+        # fall back to a label scan only when the indexed event does not
+        # match (duplicate labels must not borrow an earlier field's role).
         role = ""
         if events is not None:
-            for event in events:
-                if not isinstance(event, dict) or event.get("kind") != "type":
-                    continue
-                el = _element(event)
-                if el is None:
-                    continue
+            el = _element(events[param.step_index]) if 0 <= param.step_index < len(events) else None
+            if el is not None and events[param.step_index].get("kind") == "type":
                 from ..commands import element_name
 
                 if element_name(el) == param.field_label:
                     role = str(el.get("role") or "")
-                    break
+            if not role:
+                for event in events:
+                    if not isinstance(event, dict) or event.get("kind") != "type":
+                        continue
+                    el = _element(event)
+                    if el is None:
+                        continue
+                    from ..commands import element_name
+
+                    if element_name(el) == param.field_label:
+                        role = str(el.get("role") or "")
+                        break
         if role not in ACTIONABLE:
             continue
         if not _search_field({"role": role, "title": param.field_label}):
             continue  # only search fields have a portable type form
-        steps[param.step_index] = Step("type", role, param.field_label, word_index)
+        # All checks passed: only now does the value join the request, so a
+        # skipped parameter never leaks its value into the planner prompt.
+        words.append(value)
+        steps[param.step_index] = Step("type", role, param.field_label, len(words))
         changed = True
     if not changed:
         return teaching
