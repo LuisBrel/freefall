@@ -316,6 +316,9 @@ def map_page_rows(rows: list[dict], viewport: str, frame_w: int, frame_h: int) -
         if not (0 <= x + w // 2 < frame_w and 0 <= y + h // 2 < frame_h):
             continue
         mapped = dict(row)
+        # Keep the original CSS-px box: CDP dispatch needs CSS viewport px,
+        # while x/y/w/h become frame px for the table/planner.
+        mapped.update(css_x=int(row["x"]), css_y=int(row["y"]), css_w_px=int(row["w"]), css_h_px=int(row["h"]))
         mapped.update(x=x, y=y, w=w, h=h)
         out.append(mapped)
     return out

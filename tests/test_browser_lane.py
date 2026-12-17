@@ -168,6 +168,44 @@ def test_non_loopback_browser_url_is_refused():
     asyncio.run(run())
 
 
+def test_userinfo_debugger_url_is_refused():
+    # ws://127.0.0.1:9222@evil.com/… string-splits to a loopback-looking
+    # host but connects to evil.com: parsed URL validation must refuse it.
+    async def run():
+        targets = [{"type": "page", "webSocketDebuggerUrl": "ws://127.0.0.1:9222@evil.example/devtools/page/A"}]
+        client, _ws = fake_client(targets)
+        with pytest.raises(BrowserLaneError, match="non-loopback"):
+            await client.page_elements()
+        # Wrong port is also refused (the URL must name our DevTools port).
+        targets = [{"type": "page", "webSocketDebuggerUrl": "ws://127.0.0.1:9999/devtools/page/A"}]
+        client, _ws = fake_client(targets)
+        with pytest.raises(BrowserLaneError, match="non-loopback"):
+            await client.page_elements()
+
+    asyncio.run(run())
+
+
+def test_act_refuses_when_the_tab_changed_since_listing():
+    async def run():
+        client, _ws = fake_client(TARGETS)
+        row = dict(BUTTON_ROW, target_id="TAB-OLD")
+        with pytest.raises(BrowserLaneError, match="tab changed"):
+            await client.act("press", row)
+
+    asyncio.run(run())
+
+
+def test_act_uses_css_coordinates_not_frame_coordinates():
+    async def run():
+        client, ws = fake_client(TARGETS)
+        row = dict(BUTTON_ROW, css_x=10, css_y=20, css_w_px=120, css_h_px=32, x=110, y=70, w=240, h=64)
+        await client.act("press", row)
+        mouse = [c["params"] for c in ws.calls("Input.dispatchMouseEvent")]
+        assert all((m["x"], m["y"]) == (70, 36) for m in mouse)  # CSS centre, not frame centre
+
+    asyncio.run(run())
+
+
 def test_unreadable_browser_reply_is_an_error():
     async def run():
         client, ws = fake_client([{"type": "page", "webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/page/ABC"}])
@@ -200,7 +238,10 @@ def test_press_clicks_the_row_centre_then_settles():
         mouse = [c["params"] for c in ws.calls("Input.dispatchMouseEvent")]
         assert [m["type"] for m in mouse] == ["mouseMoved", "mousePressed", "mouseReleased"]
         assert all((m["x"], m["y"]) == (70, 36) for m in mouse)  # centre of the box
-        assert ws.methods()[0] == "Runtime.enable"
+        # No domain enables first: CDP has no Input.enable (it would fail
+        # every action on a real Chromium); evaluate/dispatch need none.
+        assert "enable" not in " ".join(ws.methods())
+        assert ws.methods()[0] == "Input.dispatchMouseEvent"
 
     asyncio.run(run())
 
@@ -266,6 +307,8 @@ def test_map_page_rows_needs_a_verified_viewport():
     assert map_page_rows(rows, "garbage", 1280, 800) == []
     mapped = map_page_rows(rows, "100,50,1380,850", 1280, 800)
     assert mapped[0]["x"] == 110 and mapped[0]["y"] == 70
+    # Original CSS box preserved for CDP dispatch.
+    assert (mapped[0]["css_x"], mapped[0]["css_y"], mapped[0]["css_w_px"], mapped[0]["css_h_px"]) == (10, 20, 120, 32)
 
 
 def test_merge_keeps_ax_numbers_and_appends_page_rows():
@@ -293,9 +336,12 @@ def test_doctor_browser_check():
     assert line.startswith("off") and fix is None
     line, fix = browser_check(Config(browser_lane="192.168.1.10:9222"))
     assert line.startswith("MISCONFIGURED") and "loopback" in line and fix
-
     async def up(_client):
         return "tab open: Example"
+
+    # Invalid viewport must surface a fix, never a bare "ok".
+    _line, fix = browser_check(Config(browser_lane="127.0.0.1:9222", browser_viewport="-5,0,10,10"), probe=up)
+    assert fix and "BROWSER_VIEWPORT" in fix
 
     line, fix = browser_check(Config(browser_lane="127.0.0.1:9222", browser_viewport="0,0,1280,800"), probe=up)
     assert "ok, tab open: Example" in line and fix is None

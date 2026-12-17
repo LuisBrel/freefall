@@ -31,6 +31,7 @@ import asyncio
 import json
 import re
 import time
+from urllib.parse import urlsplit
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 
@@ -38,7 +39,9 @@ import httpx
 from websockets.asyncio.client import connect
 
 from ..config import _is_loopback
+from ..decide.local import readings
 from ..elements import ElementTable
+from ..safety.gate import SENSITIVE_FIELD
 
 # The page-side reader. Runs in the active tab via Runtime.evaluate. It
 # collects visible, enabled-or-disabled interactive elements with a name or
@@ -61,9 +64,17 @@ _PAGE_SCRIPT = """
     el.closest('label')?.textContent ||
     el.getAttribute('placeholder') ||
     el.getAttribute('title') ||
-    el.value ||
     el.textContent ||
     '';
+  // Credential-shaped fields never contribute a value (or a name from one):
+  // password type (skipped below), -webkit-text-security masking, or a
+  // sensitive autocomplete token (password, one-time-code, cc-*).
+  const sensitive = (el) => {
+    const cs = getComputedStyle(el);
+    if (cs.webkitTextSecurity && cs.webkitTextSecurity !== 'none') return true;
+    const ac = (el.getAttribute('autocomplete') || '').toLowerCase();
+    return ac.includes('password') || ac.includes('one-time-code') || ac.startsWith('cc-');
+  };
   const roleOf = (el) => {
     const explicit = el.getAttribute('role');
     if (explicit) return explicit;
@@ -92,7 +103,7 @@ _PAGE_SCRIPT = """
     if (!role) continue;
     const name = nameOf(el).replace(/\\s+/g, ' ').trim().slice(0, 200);
     let value = '';
-    if ('value' in el && el.tagName.toLowerCase() !== 'button') value = String(el.value || '').slice(0, 200);
+    if (!sensitive(el) && 'value' in el && el.tagName.toLowerCase() !== 'button') value = String(el.value || '').slice(0, 200);
     if (!name && !value) continue;
     out.push({
       role, name, value,
@@ -113,8 +124,10 @@ SETTLE_TIMEOUT_S = 2.0
 SETTLE_POLL_S = 0.05
 _SETTLE_SCRIPT = """
 (() => {
+  // Completed entries only: duration === 0 is a cached instant load, not
+  // in-flight work (counting it stalls every action for the full cap).
   const pending = performance.getEntriesByType('resource')
-    .filter((e) => e.duration === 0 || performance.now() - e.startTime < e.duration).length;
+    .filter((e) => performance.now() - e.startTime < e.duration).length;
   const ready = document.readyState;
   return {ready, pending};
 })()
@@ -173,6 +186,7 @@ class PageElements:
     url: str
     title: str
     rows: list[dict]
+    target_id: str = ""  # active tab id the rows were listed from (act() re-verifies it)
 
     def table(self, table_id: str, frame_seq: int, width: int, height: int) -> ElementTable:
         """Rows as an ElementTable in frame pixels. The caller maps page
@@ -193,8 +207,19 @@ class PageElements:
             if name:
                 el["title"] = name[:200]
             value = str(row.get("value") or "").strip()
-            if value and value != name:
+            # Secret-shaped values never reach the planner (the page script
+            # already skips masked/sensitive-autocomplete fields; this is
+            # the brain-side belt to its suspenders). A field merely named
+            # like "Email" keeps its ordinary value.
+            if value and value != name and not any(SENSITIVE_FIELD.search(r) for r in readings(value)):
                 el["value"] = value[:200]
+            # CSS-px box + originating tab: act() dispatches in CSS px and
+            # re-verifies the tab before touching it.
+            for key in ("css_x", "css_y", "css_w_px", "css_h_px"):
+                if row.get(key) is not None:
+                    el[key] = int(row[key])
+            if row.get("target_id"):
+                el["target_id"] = str(row["target_id"])
             if row.get("disabled") is True:
                 el["enabled"] = False
             out[n] = el
@@ -223,7 +248,8 @@ class DevToolsClient:
 
     @property
     def http_base(self) -> str:
-        return f"http://{self.host}:{self.port}"
+        host = f"[{self.host}]" if ":" in self.host else self.host
+        return f"http://{host}:{self.port}"
 
     async def _get_json(self, path: str) -> Any:
         if self._http_get is not None:
@@ -242,16 +268,22 @@ class DevToolsClient:
         if not isinstance(targets, list):
             raise BrowserLaneError("browser did not return a tab list")
         for target in targets:
-            if isinstance(target, dict) and target.get("type") == "page" and target.get("webSocketDebuggerUrl"):
-                return target
+            if not (isinstance(target, dict) and target.get("type") == "page" and target.get("webSocketDebuggerUrl")):
+                continue
+            # Internal pages (extensions, devtools) are not user tabs.
+            url = str(target.get("url") or "")
+            if url.startswith(("chrome-extension://", "devtools://", "chrome://")):
+                continue
+            return target
         raise BrowserLaneError("no page tab is open in the debugging browser")
 
     async def page_elements(self) -> PageElements:
         """Visible interactive elements of the active tab (passwords excluded
         in the page script; see `_PAGE_SCRIPT`)."""
-        url = await self._session()
+        target = await self.active_target()
+        url = await self._session(expect_target=str(target.get("id") or "") or None)
         try:
-            async with self._ws_connect(url, open_timeout=self.timeout, close_timeout=2) as ws:
+            async with self._ws_connect(url, open_timeout=self.timeout, close_timeout=2, proxy=None) as ws:
                 result = await self._evaluate(ws, _PAGE_SCRIPT)
         except BrowserLaneError:
             raise
@@ -287,15 +319,28 @@ class DevToolsClient:
             url=str(result.get("url") or ""),
             title=str(result.get("title") or ""),
             rows=rows[:MAX_PAGE_ELEMENTS],
+            target_id=str(target.get("id") or ""),
         )
 
     # ------------------------------------------------------------ acting
-    async def _session(self):
-        """(ws, url) for the active tab, loopback-checked. Caller closes."""
+    async def _session(self, expect_target: str | None = None):
+        """(ws, url) for the active tab, loopback-checked. Caller closes.
+
+        The debugger URL is parsed, never string-split: userinfo tricks
+        (`ws://127.0.0.1:9222@evil.com/…`) must not pass as loopback.
+        `expect_target` binds the session to the tab the rows came from."""
         target = await self.active_target()
+        if expect_target is not None and str(target.get("id") or "") != expect_target:
+            raise BrowserLaneError("the active browser tab changed since the page was listed; refusing to act")
         url = str(target["webSocketDebuggerUrl"])
-        host = url.split("://", 1)[-1].split("/", 1)[0].split(":")[0].strip("[]")
-        if not _is_loopback(host):
+        parts = urlsplit(url)
+        if (
+            parts.scheme not in ("ws", "wss")
+            or parts.username is not None
+            or parts.password is not None
+            or not _is_loopback(parts.hostname)
+            or parts.port != self.port
+        ):
             raise BrowserLaneError("browser returned a non-loopback DevTools URL; refusing to connect")
         return url
 
@@ -304,7 +349,7 @@ class DevToolsClient:
         call_id = self._next_id
         await ws.send(json.dumps({"id": call_id, "method": method, "params": params or {}}))
         while True:
-            raw = await ws.recv()
+            raw = await asyncio.wait_for(ws.recv(), timeout=self.timeout)
             try:
                 message = json.loads(raw)
             except (ValueError, TypeError) as exc:
@@ -325,14 +370,23 @@ class DevToolsClient:
             return inner["value"]
         return None
 
-    async def wait_settled(self, ws, timeout: float = SETTLE_TIMEOUT_S) -> bool:
+    async def wait_settled(
+        self, ws, timeout: float = SETTLE_TIMEOUT_S, should_stop: Callable[[], bool] | None = None
+    ) -> bool:
         """Poll until the page reports no pending resources (cap: timeout).
 
         True when settled, False on timeout (the next frame still shows the
-        page; a never-settling page must not stall the task)."""
+        page; a never-settling page must not stall the task). A navigation
+        destroying the execution context mid-poll ends the wait instead of
+        failing the action (the next frame re-lists the new page)."""
         end = time.monotonic() + timeout
         while True:
-            state = await self._evaluate(ws, _SETTLE_SCRIPT)
+            if should_stop is not None and should_stop():
+                return False
+            try:
+                state = await self._evaluate(ws, _SETTLE_SCRIPT)
+            except BrowserLaneError:
+                return False
             if (
                 isinstance(state, dict)
                 and state.get("ready") in ("complete", "interactive")
@@ -360,16 +414,24 @@ class DevToolsClient:
         events: a stopped action sends nothing further."""
         if action not in ("press", "focus", "type"):
             raise BrowserLaneError(f"unknown page action {action!r}")
-        if row.get("disabled") is True and action == "press":
+        if row.get("disabled") is True:
             raise BrowserLaneError("that page element is disabled")
-        x = int(row["x"]) + int(row["w"]) // 2
-        y = int(row["y"]) + int(row["h"]) // 2
-        url = await self._session()
+        # CDP input takes CSS viewport px. Rows mapped for the frame carry
+        # css_x/css_y/css_w_px/css_h_px alongside frame x/y/w/h; unmapped
+        # rows (tests, direct callers) are already CSS px.
+        css_x = int(row.get("css_x", row["x"]))
+        css_y = int(row.get("css_y", row["y"]))
+        css_w = int(row.get("css_w_px", row["w"]))
+        css_h = int(row.get("css_h_px", row["h"]))
+        x = css_x + css_w // 2
+        y = css_y + css_h // 2
+        expect = str(row.get("target_id") or "") or None
+        url = await self._session(expect_target=expect)
         try:
-            async with self._ws_connect(url, open_timeout=self.timeout, close_timeout=2) as ws:
-                await self._call(ws, "Runtime.enable")
-                await self._call(ws, "Page.enable")
-                await self._call(ws, "Input.enable")
+            async with self._ws_connect(url, open_timeout=self.timeout, close_timeout=2, proxy=None) as ws:
+                # No domain enables: Runtime.evaluate and Input.dispatch*
+                # need none, and there is no Input.enable in CDP (it would
+                # fail every action on a real Chromium).
                 if action == "type":
                     # Click to focus, then keyboard input (insertText handles
                     # any text without per-key events); passwords never
@@ -382,6 +444,8 @@ class DevToolsClient:
                     await self._call(ws, "Input.insertText", {"text": text or ""})
                 elif action == "focus":
                     await self._mouse(ws, "mouseMoved", x, y)
+                    if should_stop is not None and should_stop():
+                        raise BrowserLaneError("stopped")
                     await self._mouse(ws, "mousePressed", x, y)
                     await self._mouse(ws, "mouseReleased", x, y)
                 else:  # press: a full click (down + up, like a user click)
@@ -390,7 +454,7 @@ class DevToolsClient:
                         raise BrowserLaneError("stopped")
                     await self._mouse(ws, "mousePressed", x, y)
                     await self._mouse(ws, "mouseReleased", x, y)
-                settled = await self.wait_settled(ws)
+                settled = await self.wait_settled(ws, should_stop=should_stop)
                 return {"settled": settled}
         except BrowserLaneError:
             raise

@@ -276,14 +276,15 @@ class WireSink(Executor):
         # line (Brain._dispatch runs it before execute). Act through
         # DevTools instead of the client; Dry-run only plans, Guide never
         # acts (checked below), and a stop cancels pending input events.
+        # Scripted (fake:) planners never leave dry-run — page rows included.
+        if self.scripted and not s.scripted_ok(s.mode):
+            return ExecResult(cmd, error="dry_run_only")
         if cmd.verb in ELEMENT_REF_VERBS and (cmd.args.get("element") or {}).get("source") == "page":
             if s.mode == "guide":
                 return ExecResult(cmd, error="guide_mode: Guide never acts")
             if s.mode == "dry-run":
                 return ExecResult(cmd, posted_t=s.clock.now())
             return await self._execute_page(cmd, frame)
-        if self.scripted and not s.scripted_ok(s.mode):
-            return ExecResult(cmd, error="dry_run_only")
         if s.mode == "guide" and cmd.verb not in GUIDE_VERBS:
             # The brain refuses these first; this holds even if a caller skips it.
             return ExecResult(cmd, error="guide_mode: Guide never acts")

@@ -1682,9 +1682,12 @@ class Brain:
             page = await self.browser.page_elements()
             viewport = getattr(self.browser, "viewport", "") or ""
             rows = map_page_rows(page.rows, viewport, frame.width, frame.height)
+            for row in rows:  # act() re-verifies this tab before dispatching
+                if page.target_id:
+                    row["target_id"] = page.target_id
             if not rows:
                 return base
-            page_table = PageElements(url=page.url, title=page.title, rows=rows).table(
+            page_table = PageElements(url=page.url, title=page.title, rows=rows, target_id=page.target_id).table(
                 "page", frame.seq, frame.width, frame.height
             )
             merged = merge_page_table(base, page_table)
