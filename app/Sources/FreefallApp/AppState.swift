@@ -174,6 +174,17 @@ final class AppState: ObservableObject {
         return [vendor: url]
     }
     @Published var driveConsent: Bool { didSet { defaults.set(driveConsent, forKey: "driveConsent"); if !driveConsent && mode == .drive { mode = .background } } }
+
+    /// One tap on Drive in the mode picker: grant consent and select Drive
+    /// together, then reconnect so the session gets the new mode. Replaces
+    /// the old silent downgrade (Drive greyed out, effectiveMode fell back
+    /// to Background) that left users thinking Drive was broken.
+    func allowDriveAndSelect() {
+        driveConsent = true
+        mode = .drive
+        if session == nil || status != .connected { connect() }
+        else { brainSettingsChanged() }
+    }
     /// Ask before sending, deleting, paying or entering credentials (default
     /// on). Off: Freefall never asks. Sent to the brain in session.create.
     @Published var confirmRisky: Bool { didSet { defaults.set(confirmRisky, forKey: "confirmRisky"); captureChanged(oldValue != confirmRisky) } }
