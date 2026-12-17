@@ -55,6 +55,10 @@ def test_checkpoint_round_trip_and_binding():
     cp.pending = True
     with pytest.raises(ResumeRefused, match="outcome is unknown"):
         check_binding(cp, routine(), target="FixtureApp", mode="background")
+    cp.pending = False
+    cp.next_index = -1  # direct construction bypasses Checkpoint.read
+    with pytest.raises(ResumeRefused, match="outside the routine"):
+        check_binding(cp, routine(), target="FixtureApp", mode="background")
     with pytest.raises(ValueError):
         Checkpoint.read({"digest": "x"})
 
@@ -111,6 +115,33 @@ def test_resume_refuses_when_session_mode_differs_from_caller_mode(tmp_path, mon
                 await resume_routine(brain, plan, cp, target="FixtureApp", mode="background")
             assert client.lines == []
             assert cp.next_index == 1 and not cp.pending
+
+    asyncio.run(run())
+
+
+def test_killswitch_after_allowed_dispatch_stays_pending(tmp_path, monkeypatch):
+    # Stop landing after an allowed verdict must NOT clear pending: the
+    # step may already have been posted, so the next resume must refuse
+    # for review instead of repeating it (#774 double-execution).
+    async def run():
+        async with resume_app(tmp_path, monkeypatch) as client:
+            plan = routine()
+            cp = begin(plan, target="FixtureApp", mode="background")
+            cp.next_index = 1
+            brain = client.session.brain(planning=True)
+            real_dispatch = brain._dispatch
+
+            async def dispatch_then_stop(cmd, timing, frame):
+                await real_dispatch(cmd, timing, frame)
+                brain.killswitch.trigger("Esc twice")
+
+            brain._dispatch = dispatch_then_stop
+            result = await resume_routine(brain, plan, cp, target="FixtureApp", mode="background")
+            assert result.status == "stopped" and "outcome unknown" in result.summary
+            assert cp.pending is True  # still pending: next resume refuses
+            assert cp.next_index == 1
+            with pytest.raises(ResumeRefused, match="outcome is unknown"):
+                check_binding(cp, plan, target="FixtureApp", mode="background")
 
     asyncio.run(run())
 

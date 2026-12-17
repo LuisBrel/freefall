@@ -93,8 +93,8 @@ def check_binding(checkpoint: Checkpoint, routine: Routine, *, target: str, mode
         raise ResumeRefused(f"this checkpoint is for {checkpoint.target!r}, not the current target {target!r}")
     if checkpoint.mode != mode:
         raise ResumeRefused(f"this checkpoint was made in {checkpoint.mode} mode, not {mode}")
-    if checkpoint.next_index > len(routine.steps):
-        raise ResumeRefused("checkpoint is past the end of the routine")
+    if not 0 <= checkpoint.next_index <= len(routine.steps):
+        raise ResumeRefused("checkpoint progress is outside the routine")
     if checkpoint.pending:
         raise ResumeRefused(
             "the last step's outcome is unknown (it may already have happened). "
@@ -152,7 +152,7 @@ async def resume_routine(
         if not frame or not brain.elements:
             return RunResult("stopped", "resume needs a fresh element table")
         table = await brain.elements.wait_for(frame.seq, frame.width, frame.height)
-        if session.guard_tripped() or session.stopping:
+        if session.guard_tripped() or session.stopping or brain.killswitch.stopped or brain.interrupted.is_set():
             return RunResult("stopped", "resume stopped before dispatch")
         frame = brain.ring.newest()
         if not table or not frame or table.frame_seq != frame.seq or not table.fits(frame.width, frame.height):
@@ -169,10 +169,16 @@ async def resume_routine(
         timing = ActionTiming(1, index + 1, cmd.raw, frame.t, now, now, now, now)
         await brain._dispatch(cmd, timing, frame)
         error = timing.extra.get("error")
-        if brain.killswitch.stopped or timing.extra.get("verdict") not in ("allow", "confirm"):
+        if timing.extra.get("verdict") not in ("allow", "confirm"):
+            # Refused before posting: provably nothing happened, safe to clear.
             checkpoint.pending = False
             persist()
             return RunResult("stopped", "routine action refused")
+        if brain.killswitch.stopped:
+            # Allowed, then Stop landed in-flight or just after posting: the
+            # outcome is unknown. Keep pending so the next resume refuses
+            # for review instead of repeating this step.
+            return RunResult("stopped", "resume stopped after dispatch: outcome unknown")
         if error:
             # Posted-but-unacked or failed: outcome unknown unless the
             # refusal proves nothing was posted (stale_target before send
