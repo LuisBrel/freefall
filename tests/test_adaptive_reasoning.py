@@ -183,6 +183,31 @@ def test_http_decider_malformed_fails_closed(reply):
         asyncio.run(HttpDecider().decide([QUESTIONS[2]], text="hi"))
 
 
+def test_http_fallback_decider_transport_only():
+    # Registry decider: unreachable server falls back to local heuristics;
+    # malformed replies and contract violations still fail closed.
+    from freefall.decide import get_decider
+    from freefall.decide.base import MalformedDecision
+    from freefall.decide.http_decider import _FallbackDecider
+
+    d = get_decider("http", Config())
+    assert isinstance(d, _FallbackDecider)
+    assert d.base_url == "http://127.0.0.1:8199/v1" and d.model == "laya"
+
+    def refused(request):
+        raise httpx.ConnectError("refused", request=request)
+
+    with mock_client(refused):
+        answers = asyncio.run(d.decide(QUESTIONS, text="delete the file"))
+    assert [a.name for a in answers] == [q.name for q in QUESTIONS]
+    assert all(a.backend == "local" for a in answers)
+
+    with mock_client(lambda r: httpx.Response(500, text="boom")), pytest.raises(MalformedDecision):
+        asyncio.run(d.decide(QUESTIONS, text="hi"))
+    with mock_client(lambda r: httpx.Response(200, json=GOOD)), pytest.raises(ValueError, match="text only"):
+        asyncio.run(d.decide(QUESTIONS[:1], images=[FRAME]))
+
+
 def test_http_decider_via_registry_and_config(monkeypatch):
     from freefall.decide import get_decider
 

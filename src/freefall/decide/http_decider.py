@@ -18,6 +18,8 @@ where p is P(true) (semantic option order [false, true]) — exactly what
 from time import perf_counter
 from urllib.parse import urlsplit
 
+import httpx
+
 from ..config import _is_loopback
 from ..providers._http import client
 from .base import MalformedDecision
@@ -59,5 +61,41 @@ class HttpDecider:
             raise MalformedDecision("http decider sent no usable answers") from None
 
 
+class _FallbackDecider:
+    """http decider with an offline floor: if the loopback server is
+    unreachable (connection refused / timeout), answer with `local`
+    heuristics instead of failing every safety check. Only transport
+    failures fall back: a malformed reply (MalformedDecision), a
+    contract violation (ValueError: screenshot-only, bad questions) and
+    cancellation all still propagate, so the safety gate keeps failing
+    closed on anything the server actually answered wrongly. The
+    fallback is per-call, so the server is used again as soon as it is
+    back. `base_url`/`model` proxy the primary so registry callers see
+    the same surface as a bare HttpDecider."""
+
+    def __init__(self, primary, fallback):
+        self.primary = primary
+        self.fallback = fallback
+        self.name = primary.name
+        self.text_only = True
+
+    @property
+    def base_url(self):
+        return self.primary.base_url
+
+    @property
+    def model(self):
+        return self.primary.model
+
+    async def decide(self, questions, *, text="", images=(), state=None):
+        try:
+            return await self.primary.decide(questions, text=text, images=images, state=state)
+        except httpx.TransportError:
+            return await self.fallback.decide(questions, text=text, images=images, state=state)
+
+
 def create(model, config):
-    return HttpDecider(model or MODEL, base_url=config.base_url("http") or "http://127.0.0.1:8199/v1")
+    from .local import LocalDecider
+
+    primary = HttpDecider(model or MODEL, base_url=config.base_url("http") or "http://127.0.0.1:8199/v1")
+    return _FallbackDecider(primary, LocalDecider())
