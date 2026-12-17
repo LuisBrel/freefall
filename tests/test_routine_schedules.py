@@ -38,6 +38,9 @@ def test_payload_round_trip_and_first_run_defaults_to_dry_run():
         {"routine": "x", "time": "09:00", "days": [True]},  # bool is not a day
         {"routine": "x", "time": "09:00", "days": [0], "paused": "no"},
         {"routine": "x", "time": "09:00", "days": [0], "surprise": 1},
+        {"routine": "x", "time": "09:00\n", "days": [0]},  # $ would match before \n; \Z must not
+        {"routine": "x", "time": "09:00", "days": [0], "last_run": "2026-12-14 09:00"},  # naive
+        {"routine": "x", "time": "09:00", "days": [0], "last_run": "not-a-date"},
         {"routine": "", "time": "09:00", "days": [0]},
         {"time": "09:00", "days": [0]},  # routine is required
         "not a dict",
@@ -57,6 +60,23 @@ def test_due_waiting_missed_and_paused():
     tuesday = MONDAY_0859 + timedelta(days=1)
     assert s.due(tuesday.replace(hour=9, minute=0)) == "waiting"  # not a scheduled day
     assert monday_schedule(paused=True).due(MONDAY_0859 + timedelta(minutes=1)) == "paused"
+
+
+def test_last_run_round_trips_and_validates():
+    s = monday_schedule(last_run="2026-12-13T09:00:00+01:00")
+    assert s.last_run == datetime(2026, 12, 13, 9, 0, tzinfo=BERLIN)
+    assert Schedule.read(s.payload()) == s
+    assert monday_schedule().payload().get("last_run") is None  # absent, not null-dated
+
+
+def test_midnight_crossing_grace_window():
+    # Monday 23:55 schedule checked Tuesday 00:02 (7 min later, in grace):
+    # due, with yesterday's moment as the consumed watermark.
+    s = Schedule.read({"routine": "x", "time": "23:55", "days": [0]})
+    tuesday_0002 = datetime(2026, 12, 15, 0, 2, tzinfo=BERLIN)
+    assert s.due(tuesday_0002) == "due"
+    assert s.due_moment(tuesday_0002) == datetime(2026, 12, 14, 23, 55, tzinfo=BERLIN)
+    assert s.due(datetime(2026, 12, 15, 0, 20, tzinfo=BERLIN)) == "waiting"  # past grace, not missed
 
 
 def test_due_needs_an_aware_datetime():

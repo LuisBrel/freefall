@@ -31,6 +31,9 @@ async def scheduled_app(tmp_path, monkeypatch, *, mode="background", schedules, 
             dict(mode=mode, modes=[mode, "dry-run"], target_app="FixtureApp", capabilities=["routines"])
         )
         client.frame(FIELD, BUTTON, SEND)
+        # Pin the schedule clock before routines.set seeds consumed moments:
+        # Monday 08:00, before every test moment below.
+        client.session.wall_now = lambda: datetime(2026, 12, 14, 8, 0, tzinfo=BERLIN)
         # Background replay waits for a newer frame after each step.
         client.after = lambda c: c.frame(FIELD, BUTTON, SEND)
         plan = plan or search().candidate("done").payload()
@@ -98,6 +101,76 @@ def test_missed_schedule_is_reported_once_and_never_run(tmp_path, monkeypatch):
             missed = [e for e in client.events if e["type"] == "error" and e["data"]["code"] == "schedule_missed"]
             assert len(missed) == 1 and "weekly report" in missed[0]["data"]["message"]
             assert not client.commands
+
+    asyncio.run(run())
+
+
+def test_guide_session_never_runs_or_consumes_a_schedule(tmp_path, monkeypatch):
+    # Guide blocks scheduled runs entirely — even a first-run dry-run must
+    # not bypass it, and the moment must not be consumed while in Guide.
+    async def run():
+        async with scheduled_app(
+            tmp_path, monkeypatch, schedules=[dict(routine="weekly report", time="09:00", days=[0])]
+        ) as client:
+            client.session.mode = "guide"
+            assert await client.session.check_schedules(MONDAY_0905) == []
+            assert client.session.scheduled_last["weekly report"].hour == 8  # only the seed
+            assert not [e for e in client.events if e["type"] == "error"]
+            client.session.mode = "background"  # leaving Guide: the moment still fires
+            assert await client.session.check_schedules(MONDAY_0905) == ["weekly report"]
+            await finish(client)
+
+    asyncio.run(run())
+
+
+def test_last_run_watermark_prevents_rerun_after_reconnect(tmp_path, monkeypatch):
+    # The app persists last_run; a fresh session seeded from it must not
+    # re-fire a moment that already ran inside the grace window.
+    async def run():
+        async with scheduled_app(
+            tmp_path,
+            monkeypatch,
+            schedules=[dict(routine="weekly report", time="09:00", days=[0], last_run="2026-12-14T09:00:00+01:00")],
+        ) as client:
+            assert await client.session.check_schedules(MONDAY_0905) == []
+            assert not client.commands
+
+    asyncio.run(run())
+
+
+def test_schedule_first_seen_after_its_moment_does_not_false_alarm(tmp_path, monkeypatch):
+    # Session/app starts at 14:00 with a 09:00 schedule: seeding consumes
+    # the passed moment silently — no run, no false "missed" report.
+    async def run():
+        async with scheduled_app(
+            tmp_path, monkeypatch, schedules=[dict(routine="weekly report", time="09:00", days=[0])]
+        ) as client:
+            client.session.wall_now = lambda: datetime(2026, 12, 14, 14, 0, tzinfo=BERLIN)
+            client.session.scheduled_last = {}  # a fresh session first seeing it at 14:00
+            await client.receive(
+                "routines.set",
+                routines=[dict(name="weekly report", plan=search().candidate("done").payload())],
+                schedules=[dict(routine="weekly report", time="09:00", days=[0])],
+            )
+            at_1405 = datetime(2026, 12, 14, 14, 5, tzinfo=BERLIN)
+            assert await client.session.check_schedules(at_1405) == []
+            assert not [e for e in client.events if e["type"] == "error"]
+            assert not client.commands
+
+    asyncio.run(run())
+
+
+def test_cancelled_scheduled_turn_does_not_leak_unattended(tmp_path, monkeypatch):
+    async def run():
+        async with scheduled_app(
+            tmp_path, monkeypatch, schedules=[dict(routine="weekly report", time="09:00", days=[0])]
+        ) as client:
+            assert await client.session.check_schedules(MONDAY_0905) == ["weekly report"]
+            job = client.session.job
+            await client.session.stop()  # the sanctioned cancel path (Esc/Stop)
+            with pytest.raises(asyncio.CancelledError):
+                await job
+            assert client.session.unattended is False
 
     asyncio.run(run())
 
