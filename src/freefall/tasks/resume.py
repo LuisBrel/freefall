@@ -118,8 +118,17 @@ async def resume_routine(
     before the next dispatch. Returns RunResult("done") when the
     remaining steps ack, ("stopped", reason) on any refusal/unknown —
     never a planner handoff (resume is explicit or not at all)."""
-    check_binding(checkpoint, routine, target=target, mode=mode)
     session = brain.executor.s
+    # Bind to the executing Session, not just the caller's word: a caller
+    # that copies the checkpoint's saved target/mode into `target`/`mode`
+    # would otherwise pass check_binding while this Session is bound to a
+    # different app/mode, and the remaining steps would dispatch there.
+    actual_target = session.target_app
+    if actual_target is None or actual_target != target:
+        raise ResumeRefused(f"this session is bound to {actual_target!r}, not the resume target {target!r}")
+    if session.mode != mode:
+        raise ResumeRefused(f"this session is in {session.mode} mode, not {mode}")
+    check_binding(checkpoint, routine, target=target, mode=mode)
 
     def persist() -> None:
         if callable(save):

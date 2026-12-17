@@ -76,6 +76,45 @@ def test_resume_after_ack_skips_the_acked_step(tmp_path, monkeypatch):
     asyncio.run(run())
 
 
+def test_resume_refuses_when_session_target_differs_from_caller_target(tmp_path, monkeypatch):
+    # The reproduced gap: the caller copies the checkpoint's saved target
+    # into `target`, so checkpoint-vs-caller binding passes — but the
+    # executing Session is bound to another app. Resume must refuse before
+    # resolving or dispatching any step into that Session.
+    async def run():
+        async with resume_app(tmp_path, monkeypatch) as client:
+            plan = routine()
+            cp = begin(plan, target="FixtureApp", mode="background")
+            cp.next_index = 1
+            client.session.target_app = "OtherApp"  # session bound elsewhere
+            brain = client.session.brain(planning=True)
+            with pytest.raises(ResumeRefused, match="bound to 'OtherApp'"):
+                await resume_routine(brain, plan, cp, target="FixtureApp", mode="background")
+            assert client.lines == []  # nothing dispatched
+            assert cp.next_index == 1 and not cp.pending
+
+    asyncio.run(run())
+
+
+def test_resume_refuses_when_session_mode_differs_from_caller_mode(tmp_path, monkeypatch):
+    # Same gap on mode: checkpoint/caller say background, the executing
+    # Session runs dry-run. Refuse before dispatch; the matching control
+    # (test_resume_after_ack_skips_the_acked_step) still runs.
+    async def run():
+        async with resume_app(tmp_path, monkeypatch) as client:
+            plan = routine()
+            cp = begin(plan, target="FixtureApp", mode="background")
+            cp.next_index = 1
+            client.session.mode = "dry-run"  # session in another mode
+            brain = client.session.brain(planning=True)
+            with pytest.raises(ResumeRefused, match="session is in dry-run mode"):
+                await resume_routine(brain, plan, cp, target="FixtureApp", mode="background")
+            assert client.lines == []
+            assert cp.next_index == 1 and not cp.pending
+
+    asyncio.run(run())
+
+
 def test_lost_ack_stays_pending_and_resume_refuses(tmp_path, monkeypatch):
     async def run():
         async with resume_app(tmp_path, monkeypatch) as client:
