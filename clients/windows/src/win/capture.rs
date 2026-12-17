@@ -27,6 +27,8 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO};
+use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
@@ -167,20 +169,27 @@ impl Stream {
             }
             if let Some(f) = newest {
                 let content = f.ContentSize().map_err(err("content size"))?;
-                let surface = f.Surface().map_err(err("surface"))?;
-                let access: IDirect3DDxgiInterfaceAccess = surface.cast().map_err(err("surface access"))?;
-                // SAFETY: the surface wraps a D3D11 texture on our device.
-                let texture: ID3D11Texture2D = unsafe { access.GetInterface() }.map_err(err("texture"))?;
-                let img = d3d.read(&texture, content);
-                let _ = f.Close();
-                if content.Width != self.size.Width || content.Height != self.size.Height {
-                    // The window or monitor changed size: new buffers for the next frames.
-                    self.pool
-                        .Recreate(&d3d.winrt, FORMAT, 2, content)
-                        .map_err(err("recreate"))?;
-                    self.size = content;
+                if !frame::has_pixels(content.Width, content.Height) {
+                    // A minimized or mid-resize window sends an empty frame:
+                    // skip it (Recreate would fail with E_INVALIDARG) and keep
+                    // the last frame, as for an unchanged screen.
+                    let _ = f.Close();
+                } else {
+                    let surface = f.Surface().map_err(err("surface"))?;
+                    let access: IDirect3DDxgiInterfaceAccess = surface.cast().map_err(err("surface access"))?;
+                    // SAFETY: the surface wraps a D3D11 texture on our device.
+                    let texture: ID3D11Texture2D = unsafe { access.GetInterface() }.map_err(err("texture"))?;
+                    let img = d3d.read(&texture, content);
+                    let _ = f.Close();
+                    if content.Width != self.size.Width || content.Height != self.size.Height {
+                        // The window or monitor changed size: new buffers for the next frames.
+                        self.pool
+                            .Recreate(&d3d.winrt, FORMAT, 2, content)
+                            .map_err(err("recreate"))?;
+                        self.size = content;
+                    }
+                    self.last = Some(img?);
                 }
-                self.last = Some(img?);
             }
             if self.last.is_some() || Instant::now() >= deadline {
                 break;
@@ -207,34 +216,47 @@ struct Monitor {
     rect: [i32; 4],
 }
 
-
 unsafe extern "system" fn collect_monitor(m: HMONITOR, _: HDC, _: *mut RECT, lparam: LPARAM) -> BOOL {
-    // SAFETY: lparam is the &mut Vec<(HMONITOR, bool, RECT)> passed below.
-    let out = unsafe { &mut *(lparam.0 as *mut Vec<(HMONITOR, bool, RECT)>) };
+    // SAFETY: lparam is the &mut (Vec<(HMONITOR, bool, RECT)>, bool) passed
+    // below; the bool records any GetMonitorInfoW failure.
+    let out = unsafe { &mut *(lparam.0 as *mut (Vec<(HMONITOR, bool, RECT)>, bool)) };
     let mut info = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
         ..Default::default()
     };
     // SAFETY: valid monitor handle from the enumeration and a sized struct.
     if unsafe { GetMonitorInfoW(m, &mut info) }.as_bool() {
-        out.push((m, info.dwFlags & MONITORINFOF_PRIMARY != 0, info.rcMonitor));
+        out.0
+            .push((m, info.dwFlags & MONITORINFOF_PRIMARY != 0, info.rcMonitor));
+    } else {
+        out.1 = true; // partial enumeration: caller keeps the old layout
     }
     BOOL(1)
 }
 
-/// Monitors, the primary first: display 1 is the primary monitor.
-fn monitors() -> Vec<Monitor> {
-    let mut found: Vec<(HMONITOR, bool, RECT)> = Vec::new();
-    // SAFETY: the callback only pushes into `found`, which outlives the call.
-    let _ = unsafe { EnumDisplayMonitors(None, None, Some(collect_monitor), LPARAM(&mut found as *mut _ as isize)) };
+/// Monitors, the primary first: display 1 is the primary monitor. None when
+/// the enumeration failed or came back partial (any monitor's info read
+/// failed) — the caller then keeps its last known layout instead of
+/// silently shortening it until the next cycle.
+fn monitors() -> Option<Vec<Monitor>> {
+    let mut state: (Vec<(HMONITOR, bool, RECT)>, bool) = (Vec::new(), false);
+    // SAFETY: the callback only pushes into `state`, which outlives the call.
+    let enumerated =
+        unsafe { EnumDisplayMonitors(None, None, Some(collect_monitor), LPARAM(&mut state as *mut _ as isize)) };
+    if !enumerated.as_bool() || state.1 {
+        return None;
+    }
+    let (mut found, _) = state;
     found.sort_by_key(|(_, primary, r)| (!primary, r.left, r.top));
-    found
-        .into_iter()
-        .map(|(handle, _, r)| Monitor {
-            handle,
-            rect: [r.left, r.top, r.right, r.bottom],
-        })
-        .collect()
+    Some(
+        found
+            .into_iter()
+            .map(|(handle, _, r)| Monitor {
+                handle,
+                rect: [r.left, r.top, r.right, r.bottom],
+            })
+            .collect(),
+    )
 }
 
 pub struct WinCapture {
@@ -249,13 +271,17 @@ pub struct WinCapture {
 
 impl WinCapture {
     pub fn new(target: Option<TargetBinding>) -> Result<WinCapture, String> {
-        if !GraphicsCaptureSession::IsSupported().unwrap_or(false) {
-            return Err("capture: Windows.Graphics.Capture is not supported here (Windows 10 1903 or later)".into());
+        let mut session = 0u32;
+        // SAFETY: a plain out-parameter call on this process's own id.
+        let session = unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) }
+            .ok()
+            .map(|_| session);
+        let supported =
+            GraphicsCaptureSession::IsSupported().map_err(|e| format!("{} ({:#010x})", e.message(), e.code().0));
+        if let Some(why) = frame::capture_unavailable(session, supported) {
+            return Err(why);
         }
-        let monitors = monitors();
-        if monitors.is_empty() {
-            return Err("capture: no monitor".into());
-        }
+        let monitors = monitors().filter(|v| !v.is_empty()).ok_or("capture: no monitor")?;
         Ok(WinCapture {
             d3d: D3d::new()?,
             jpeg: Jpeg::new()?,
@@ -275,15 +301,11 @@ impl WinCapture {
     /// with live window/input coordinates. Cheap (EnumDisplayMonitors
     /// only); a failed enumeration keeps the last known layout.
     fn refresh_layout(&mut self) {
-        let fresh = monitors();
-        if fresh.is_empty() {
+        // Failed/partial enumeration: keep the last known layout whole.
+        let Some(fresh) = monitors().filter(|v| !v.is_empty()) else {
             return;
-        }
-        let old_pairs: Vec<(isize, [i32; 4])> = self
-            .monitors
-            .iter()
-            .map(|m| (m.handle.0 as isize, m.rect))
-            .collect();
+        };
+        let old_pairs: Vec<(isize, [i32; 4])> = self.monitors.iter().map(|m| (m.handle.0 as isize, m.rect)).collect();
         let new_pairs: Vec<(isize, [i32; 4])> = fresh.iter().map(|m| (m.handle.0 as isize, m.rect)).collect();
         for key in winlist::stale_monitor_keys(&old_pairs, &new_pairs) {
             self.streams.remove(&key);
@@ -292,7 +314,8 @@ impl WinCapture {
     }
 
     fn monitor_stream(&mut self, display: u32) -> Result<(&Bgra, [i32; 4]), String> {
-        self.refresh_layout();
+        // No refresh here: the session calls Capture::refresh once per
+        // cycle, so plan and crop read the same enumeration.
         let m = *self
             .monitors
             .get(display.wrapping_sub(1) as usize)
@@ -321,7 +344,7 @@ impl WinCapture {
     }
 
     fn encode(&self, img: Bgra, owner: Option<TargetBinding>) -> Result<Frame, String> {
-        let img = frame::downscale(img, frame::MAX_WIDTH);
+        let img = frame::fit(img, frame::MAX_EDGE);
         Ok(Frame {
             jpeg: self.jpeg.encode(&img)?,
             width: img.width,
@@ -434,4 +457,3 @@ impl Capture for WinCapture {
         self.encode(img, Some(target))
     }
 }
-
