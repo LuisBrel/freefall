@@ -25,7 +25,7 @@ import httpx
 
 from ..config import _is_loopback
 from ..providers._http import client
-from .base import MalformedDecision
+from .base import Answer, MalformedDecision, Question
 from .jev import systemone_answers, systemone_questions
 from .structured import validate
 
@@ -35,7 +35,7 @@ MODEL = "laya"
 class HttpDecider:
     text_only = True
 
-    def __init__(self, model=MODEL, *, base_url="http://127.0.0.1:8199/v1"):
+    def __init__(self, model: str = MODEL, *, base_url: str = "http://127.0.0.1:8199/v1") -> None:
         self.model = model or MODEL
         self.base_url = base_url.rstrip("/")
         host = urlsplit(self.base_url).hostname
@@ -43,7 +43,9 @@ class HttpDecider:
             raise ValueError("http decider URL must be loopback (127.0.0.1 or ::1)")
         self.name = f"http:{self.model}"
 
-    async def decide(self, questions, *, text="", images=(), state=None):
+    async def decide(
+        self, questions: list[Question], *, text: str = "", images: tuple = (), state: dict | None = None
+    ) -> list[Answer]:
         if not questions:
             return []
         validate(questions)
@@ -76,21 +78,23 @@ class _FallbackDecider:
     back. `base_url`/`model` proxy the primary so registry callers see
     the same surface as a bare HttpDecider."""
 
-    def __init__(self, primary, fallback):
+    def __init__(self, primary: HttpDecider, fallback) -> None:
         self.primary = primary
         self.fallback = fallback
         self.name = primary.name
         self.text_only = True
 
     @property
-    def base_url(self):
+    def base_url(self) -> str:
         return self.primary.base_url
 
     @property
-    def model(self):
+    def model(self) -> str:
         return self.primary.model
 
-    async def decide(self, questions, *, text="", images=(), state=None):
+    async def decide(
+        self, questions: list[Question], *, text: str = "", images: tuple = (), state: dict | None = None
+    ) -> list[Answer]:
         try:
             return await self.primary.decide(questions, text=text, images=images, state=state)
         except httpx.TransportError as exc:
@@ -104,7 +108,7 @@ class _FallbackDecider:
             return await self.fallback.decide(questions, text=text, images=images, state=state)
 
 
-def create(model, config):
+def create(model: str | None, config) -> _FallbackDecider:
     from .local import LocalDecider
 
     primary = HttpDecider(model or MODEL, base_url=config.base_url("http") or "http://127.0.0.1:8199/v1")

@@ -433,6 +433,19 @@ def _checked(key: str, current: Any, value: Any) -> Any:
     return value
 
 
+# Reasoning efforts any provider understands (empty = unset/provider
+# default). Per-model support still varies (Gemini rejects `minimal` on
+# some models, Chat Completions has no `xhigh`); the provider's own
+# refusal surfaces those. This only catches typos/garbage at load time.
+REASONING_EFFORTS = frozenset({"", "none", "minimal", "low", "medium", "high", "xhigh"})
+
+
+def _checked_effort(key: str, value: Any) -> str:
+    if not isinstance(value, str) or value.strip().lower() not in REASONING_EFFORTS:
+        raise ValueError(f"config {key!r} must be one of {sorted(REASONING_EFFORTS - {''})}, got {value!r}")
+    return value.strip().lower()
+
+
 def _checked_ollama(value: Any) -> dict[str, Any]:
     """[ollama] table: think = true | false | ["model", ...]."""
     if not isinstance(value, dict):
@@ -467,6 +480,9 @@ def _apply(cfg: Config, data: dict[str, Any]) -> set[str]:
                 cfg.base_urls.update(value)
         elif key == "ollama":
             cfg.ollama.update(_checked_ollama(value))
+        elif key in ("reasoning_effort", "reasoning_effort_high"):
+            setattr(cfg, key, _checked_effort(key, value))
+            applied.add(key)
         elif key in names:
             setattr(cfg, key, _checked(key, getattr(cfg, key), value))
     return applied
