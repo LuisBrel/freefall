@@ -190,21 +190,21 @@ def test_chain_stream_closes_rest_on_early_exit():
 
 def test_failed_open_cancels_the_replan_watcher():
     # _open_stream_with_fallback raising must not leak the replan watcher
-    # task created just before it in _turn.
+    # task created just before it in _turn: after the failed turn, no
+    # watcher task may still be pending.
     primary = FailingProvider(retryable=False)
     brain, _ = make_brain(primary, [])
     brain.cfg.replan_check = True
-    started = []
-    real_watch = brain._replan_watch
 
-    async def spy(request_t):
-        started.append(asyncio.current_task())
-        return await real_watch(request_t)
+    async def go():
+        result = await brain.run("test")  # run() reports, not raises
+        await asyncio.sleep(0)  # let any cancelled task finish unwinding
+        watchers = [t for t in asyncio.all_tasks() if t.get_name() != "MainThread"]
+        return result, watchers
 
-    brain._replan_watch = spy
-    result = asyncio.run(brain.run("test"))  # run() reports, not raises
+    result, watchers = asyncio.run(go())
     assert result.status != "done"
-    assert started and started[0].done()  # watcher was cancelled, not leaked
+    assert watchers == []
 
 
 def test_no_fallback_configured_is_unchanged():

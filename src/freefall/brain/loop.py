@@ -1908,6 +1908,9 @@ class Brain:
         try:
             active_provider, stream = await self._open_stream_with_fallback(messages, images)
         except BaseException:
+            # The dispatcher and the replan watcher were already started:
+            # neither may outlive a failed open.
+            disp_task.cancel()
             if replan_task:
                 replan_task.cancel()
             raise
