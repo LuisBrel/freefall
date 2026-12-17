@@ -65,8 +65,29 @@ FREEFALL_ENVS = {
 }
 
 CWD_CONFIG = Path("freefall.toml")
+
+
+def _canonical_home() -> Path:
+    """Real user's home from the passwd database, never $HOME.
+
+    $HOME can be overridden by a sandbox/IDE shell, which silently moved
+    config/data roots: the CLI then read a different config.toml (or
+    none) than the app-started brain, and vice versa. FREEFALL_HOME wins
+    when set (tests). Same rule as local_speech and the signing scripts.
+    """
+    override = os.environ.get("FREEFALL_HOME")
+    if override:
+        return Path(override).expanduser()
+    try:
+        import pwd
+
+        return Path(pwd.getpwuid(os.getuid()).pw_dir)
+    except Exception:
+        return Path.home()
+
+
 CONFIG_PATHS = [
-    Path.home() / ".config" / "freefall" / "config.toml",
+    _canonical_home() / ".config" / "freefall" / "config.toml",
     CWD_CONFIG,
 ]
 # A config file in the working directory can ride along with a cloned repo.
@@ -290,7 +311,7 @@ class Config:
     # storage
     runs_dir: str = "runs"
     log_sessions: bool = False  # serve: write one JSONL timing log per app session to runs_dir
-    data_dir: str = str(Path.home() / ".freefall")
+    data_dir: str = str(_canonical_home() / ".freefall")
     # Per-app notes (data_dir/app-notes.json, `freefall notes`): sent to the
     # model only for the app they are written for. False: never sent. A
     # client can turn them off per session (session.create `app_notes: false`).

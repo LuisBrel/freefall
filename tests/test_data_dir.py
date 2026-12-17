@@ -12,7 +12,9 @@ def mode(path):
 
 @pytest.fixture
 def home(tmp_path, monkeypatch):
-    monkeypatch.setenv("HOME", str(tmp_path))
+    # socket_path resolves home via config._canonical_home (passwd db,
+    # never $HOME), so tests point it at tmp_path with FREEFALL_HOME.
+    monkeypatch.setenv("FREEFALL_HOME", str(tmp_path))
     return tmp_path
 
 

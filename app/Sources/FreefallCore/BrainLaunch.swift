@@ -107,10 +107,25 @@ public enum BrainLaunch {
     /// quits when the app closes its stdin, so a crashed app never leaves a
     /// brain with stale keys behind. A brain started by hand keeps its own
     /// environment; this is only the app's launch.
+    /// The real user's home from the passwd database, never $HOME: a
+    /// sandbox/IDE can override $HOME (e.g. into a project folder), which
+    /// silently moved the brain's config/models/control-socket roots —
+    /// the app then reported "not downloaded"/"not connected" while a
+    /// shell with the sandbox HOME reported everything ready. One user,
+    /// one home. Falls back to $HOME only when the lookup fails.
+    public static func canonicalHome(env: [String: String]) -> String {
+        if let override = env["FREEFALL_HOME"], !override.isEmpty { return override }
+        if let pw = getpwuid(getuid()), let dir = pw.pointee.pw_dir {
+            return String(cString: dir)
+        }
+        return env["HOME"] ?? NSHomeDirectory()
+    }
+
     public static func childEnvironment(base: [String: String], keys: [String: String],
                                         ownerToken: String? = nil,
                                         baseURLs: [String: String] = [:]) -> [String: String] {
         var env = base.filter { !isInheritedAPIKeyEnv($0.key) }
+        env["HOME"] = canonicalHome(env: base)
         env.removeValue(forKey: ownerTokenEnv)  // only the token made for this launch
         let given = keys.filter { !$0.value.isEmpty }
         for (k, v) in given { env[k] = v }

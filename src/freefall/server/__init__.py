@@ -28,7 +28,12 @@ from .session import Session
 
 
 def socket_path(port):
-    directory = Path.home() / ".freefall"
+    # Canonical home (passwd db, FREEFALL_HOME wins): one implementation in
+    # config, so the CLI and the app-started brain can never split the
+    # control socket between two homes. See config._canonical_home.
+    from ..config import _canonical_home
+
+    directory = _canonical_home() / ".freefall"
     if sys.platform == "win32":
         directory.mkdir(parents=True, exist_ok=True)
         return directory / f"control-{port}.json"
