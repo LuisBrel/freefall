@@ -24,16 +24,20 @@ the lane stays off unless the user turns it on for a profile they created.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
+from urllib.parse import urlsplit
 
 import httpx
 from websockets.asyncio.client import connect
 
 from ..config import _is_loopback
+from ..decide.local import readings
 from ..elements import ElementTable
+from ..safety.gate import SENSITIVE_FIELD
 
 # The page-side reader. Runs in the active tab via Runtime.evaluate. It
 # collects visible, enabled-or-disabled interactive elements with a name or
@@ -56,9 +60,17 @@ _PAGE_SCRIPT = """
     el.closest('label')?.textContent ||
     el.getAttribute('placeholder') ||
     el.getAttribute('title') ||
-    el.value ||
     el.textContent ||
     '';
+  // Credential-shaped fields never contribute a value (or a name from one):
+  // -webkit-text-security masking, or a sensitive autocomplete token
+  // (password, one-time-code, cc-*).
+  const sensitive = (el) => {
+    const cs = getComputedStyle(el);
+    if (cs.webkitTextSecurity && cs.webkitTextSecurity !== 'none') return true;
+    const ac = (el.getAttribute('autocomplete') || '').toLowerCase();
+    return ac.includes('password') || ac.includes('one-time-code') || ac.startsWith('cc-');
+  };
   const roleOf = (el) => {
     const explicit = el.getAttribute('role');
     if (explicit) return explicit;
@@ -87,7 +99,7 @@ _PAGE_SCRIPT = """
     if (!role) continue;
     const name = nameOf(el).replace(/\\s+/g, ' ').trim().slice(0, 200);
     let value = '';
-    if ('value' in el && el.tagName.toLowerCase() !== 'button') value = String(el.value || '').slice(0, 200);
+    if (!sensitive(el) && 'value' in el && el.tagName.toLowerCase() !== 'button') value = String(el.value || '').slice(0, 200);
     if (!name && !value) continue;
     out.push({
       role, name, value,
@@ -175,8 +187,13 @@ class PageElements:
             if name:
                 el["title"] = name[:200]
             value = str(row.get("value") or "").strip()
-            if value and value != name:
+            # Secret-shaped values never reach the planner (page script
+            # already skips masked/sensitive-autocomplete fields).
+            if value and value != name and not any(SENSITIVE_FIELD.search(r) for r in readings(value)):
                 el["value"] = value[:200]
+            for key in ("css_x", "css_y", "css_w_px", "css_h_px"):
+                if row.get(key) is not None:
+                    el[key] = int(row[key])
             if row.get("disabled") is True:
                 el["enabled"] = False
             out[n] = el
@@ -205,7 +222,8 @@ class DevToolsClient:
 
     @property
     def http_base(self) -> str:
-        return f"http://{self.host}:{self.port}"
+        host = f"[{self.host}]" if ":" in self.host else self.host
+        return f"http://{host}:{self.port}"
 
     async def _get_json(self, path: str) -> Any:
         if self._http_get is not None:
@@ -224,8 +242,13 @@ class DevToolsClient:
         if not isinstance(targets, list):
             raise BrowserLaneError("browser did not return a tab list")
         for target in targets:
-            if isinstance(target, dict) and target.get("type") == "page" and target.get("webSocketDebuggerUrl"):
-                return target
+            if not (isinstance(target, dict) and target.get("type") == "page" and target.get("webSocketDebuggerUrl")):
+                continue
+            # Internal pages (extensions, devtools) are not user tabs.
+            url = str(target.get("url") or "")
+            if url.startswith(("chrome-extension://", "devtools://", "chrome://")):
+                continue
+            return target
         raise BrowserLaneError("no page tab is open in the debugging browser")
 
     async def page_elements(self) -> PageElements:
@@ -234,12 +257,20 @@ class DevToolsClient:
         target = await self.active_target()
         url = str(target["webSocketDebuggerUrl"])
         # The browser hands back its own loopback URL; refuse anything else
-        # before connecting, exactly like a configured host.
-        host = url.split("://", 1)[-1].split("/", 1)[0].split(":")[0].strip("[]")
-        if not _is_loopback(host):
+        # before connecting, exactly like a configured host. Parsed, never
+        # string-split: userinfo tricks (ws://127.0.0.1:9222@evil.com/…)
+        # must not pass as loopback.
+        parts = urlsplit(url)
+        if (
+            parts.scheme not in ("ws", "wss")
+            or parts.username is not None
+            or parts.password is not None
+            or not _is_loopback(parts.hostname)
+            or parts.port != self.port
+        ):
             raise BrowserLaneError("browser returned a non-loopback DevTools URL; refusing to connect")
         try:
-            async with self._ws_connect(url, open_timeout=self.timeout, close_timeout=2) as ws:
+            async with self._ws_connect(url, open_timeout=self.timeout, close_timeout=2, proxy=None) as ws:
                 await ws.send(
                     json.dumps(
                         {
@@ -249,7 +280,7 @@ class DevToolsClient:
                         }
                     )
                 )
-                raw = await ws.recv()
+                raw = await asyncio.wait_for(ws.recv(), timeout=self.timeout)
         except BrowserLaneError:
             raise
         except Exception as exc:
