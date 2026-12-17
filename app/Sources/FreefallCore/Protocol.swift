@@ -654,13 +654,19 @@ public struct RoutineSchedule: Codable, Equatable, Sendable {
     public var days: [Int]
     public var paused: Bool?
     public var first_run_dry_run: Bool?
+    /// ISO-8601 moment this schedule last fired/was reported, persisted by
+    /// the app so a reconnect inside the grace window cannot re-run it
+    /// (the brain seeds its consumed-moment map from it).
+    public var last_run: String?
 
-    public init(routine: String, time: String, days: [Int], paused: Bool? = nil, firstRunDryRun: Bool? = nil) {
+    public init(routine: String, time: String, days: [Int], paused: Bool? = nil, firstRunDryRun: Bool? = nil,
+                lastRun: String? = nil) {
         self.routine = routine
         self.time = time
         self.days = days
         self.paused = paused
         self.first_run_dry_run = firstRunDryRun
+        self.last_run = lastRun
     }
 }
 

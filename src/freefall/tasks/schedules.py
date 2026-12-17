@@ -29,7 +29,7 @@ from datetime import datetime, time, timedelta
 GRACE_MINUTES = 10
 MAX_SCHEDULES = 32
 
-_HHMM = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
+_HHMM = re.compile(r"\A([01]\d|2[0-3]):([0-5]\d)\Z")
 # Python weekday(): Monday is 0. A schedule names the days it may run on.
 _ALL_DAYS = frozenset(range(7))
 
@@ -42,6 +42,20 @@ def _check_hhmm(value: object) -> str:
 
 def _parse_hhmm(value: str) -> time:
     return time(int(value[:2]), int(value[3:]))
+
+
+def _check_last_run(value: object) -> datetime | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or len(value) > 40:
+        raise ValueError("invalid schedule last_run")
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        raise ValueError("invalid schedule last_run") from None
+    if parsed.tzinfo is None:
+        raise ValueError("invalid schedule last_run")
+    return parsed
 
 
 def _check_days(value: object) -> tuple[int, ...]:
@@ -66,21 +80,29 @@ class Schedule:
     # True until the first scheduled run has been approved and completed.
     # Set by the app, never by a payload: a payload may only carry it forward.
     first_run_dry_run: bool = True
+    # The scheduled moment last started or reported, as the app persisted
+    # it (ISO-8601, aware). Seeds the session's consumed-moment map so a
+    # reconnect/restart inside the grace window cannot re-run a moment
+    # that already fired, nor report it missed.
+    last_run: datetime | None = None
 
     def payload(self) -> dict:
-        return dict(
+        p = dict(
             routine=self.routine,
             time=self.time_hhmm,
             days=list(self.days),
             paused=self.paused,
             first_run_dry_run=self.first_run_dry_run,
         )
+        if self.last_run is not None:
+            p["last_run"] = self.last_run.isoformat()
+        return p
 
     @classmethod
     def read(cls, data: object) -> Schedule:
         if not isinstance(data, dict):
             raise ValueError("invalid schedule")
-        allowed = {"routine", "time", "days", "paused", "first_run_dry_run"}
+        allowed = {"routine", "time", "days", "paused", "first_run_dry_run", "last_run"}
         if not set(data) <= allowed or not {"routine", "time", "days"} <= set(data):
             raise ValueError("invalid schedule")
         name = data["routine"]
@@ -90,12 +112,14 @@ class Schedule:
         first = data.get("first_run_dry_run", True)
         if type(paused) is not bool or type(first) is not bool:
             raise ValueError("invalid schedule flag")
+        last_run = _check_last_run(data.get("last_run"))
         return cls(
             routine=" ".join(name.split()).casefold(),
             time_hhmm=_check_hhmm(data["time"]),
             days=_check_days(data["days"]),
             paused=paused,
             first_run_dry_run=first,
+            last_run=last_run,
         )
 
     def _moment(self, day, tz) -> datetime:
@@ -119,14 +143,34 @@ class Schedule:
         if now.tzinfo is None:
             raise ValueError("schedule due() needs an aware datetime")
         local = now
-        if local.weekday() not in self.days:
-            return "waiting"
-        moment = self._moment(local.date(), local.tzinfo)
-        if local < moment:
-            return "waiting"
-        if local - moment <= timedelta(minutes=GRACE_MINUTES):
-            return "due"
-        return "missed"
+        # Today's moment first; just after midnight, yesterday's moment is
+        # still inside grace (a 23:55 run checked at 00:02 must fire or be
+        # reported, not silently dropped).
+        for day in (local.date(), local.date() - timedelta(days=1)):
+            if day.weekday() not in self.days:
+                continue
+            moment = self._moment(day, local.tzinfo)
+            if local < moment:
+                continue
+            if local - moment <= timedelta(minutes=GRACE_MINUTES):
+                return "due"
+            if day == local.date():
+                return "missed"
+        return "waiting"
+
+    def due_moment(self, now: datetime) -> datetime | None:
+        """The scheduled moment `due()` evaluated at `now` (today's, or
+        yesterday's just after midnight); None when neither day is
+        scheduled. Callers record this as consumed, never today's date
+        blindly."""
+        if now.tzinfo is None:
+            raise ValueError("schedule due_moment() needs an aware datetime")
+        for day in (now.date(), now.date() - timedelta(days=1)):
+            if day.weekday() in self.days:
+                moment = self._moment(day, now.tzinfo)
+                if now >= moment:
+                    return moment
+        return None
 
     def next_after(self, now: datetime) -> datetime | None:
         """The next scheduled moment strictly after `now`, or None if paused
@@ -182,9 +226,9 @@ def due_routines(schedules, now: datetime, last_run: dict) -> list:
     for schedule in schedules:
         if schedule.due(now) != "due":
             continue
-        moment = schedule._moment(now.date(), now.tzinfo)
+        moment = schedule.due_moment(now)
         consumed = last_run.get(schedule.routine)
-        if consumed is not None and consumed >= moment:
+        if consumed is not None and moment is not None and consumed >= moment:
             continue
         out.append(schedule)
     return out
@@ -199,9 +243,9 @@ def missed_routines(schedules, now: datetime, last_run: dict) -> list:
     for schedule in schedules:
         if schedule.due(now) != "missed":
             continue
-        moment = schedule._moment(now.date(), now.tzinfo)
+        moment = schedule.due_moment(now)
         consumed = last_run.get(schedule.routine)
-        if consumed is not None and consumed >= moment:
+        if consumed is not None and moment is not None and consumed >= moment:
             continue
         out.append(schedule)
     return out

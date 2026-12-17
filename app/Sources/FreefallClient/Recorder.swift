@@ -47,7 +47,7 @@ public struct RecordedEvent: Codable, Equatable, Sendable {
         var o: [String: JSONValue] = ["kind": .string(kind.rawValue)]
         if let text { o["text"] = .string(text) }
         if let chord { o["chord"] = .string(chord) }
-        if elementRole != nil || elementLabel != nil {
+        if elementRole != nil || elementLabel != nil || elementSubrole != nil {
             var el: [String: JSONValue] = [:]
             if let elementRole { el["role"] = .string(elementRole) }
             if let elementLabel { el["title"] = .string(elementLabel) }
@@ -86,6 +86,9 @@ public final class Recorder {
 
     private var pendingText = ""
     private var pendingHit: RecordedHit?
+    /// True while typing into a secure field: keystrokes are counted, never
+    /// buffered — the placeholder carries no text (see flushText).
+    private var pendingSecure = false
 
     public init() {}
 
@@ -93,6 +96,7 @@ public final class Recorder {
         events = []
         pendingText = ""
         pendingHit = nil
+        pendingSecure = false
         isRecording = true
     }
 
@@ -102,21 +106,29 @@ public final class Recorder {
     }
 
     private func flushText() {
-        guard !pendingText.isEmpty, let hit = pendingHit else {
+        let secure = pendingSecure || pendingHit?.secure == true
+        guard secure || !pendingText.isEmpty, let hit = pendingHit else {
             pendingText = ""
             pendingHit = nil
+            pendingSecure = false
             return
         }
-        // Secure: never store the text (placeholder only, brain-side too).
-        let text = hit.secure ? nil : pendingText
+        // Secure: text was never buffered (placeholder only, brain-side too).
+        let text = secure ? nil : pendingText
         append(RecordedEvent(kind: .type, text: text, elementRole: hit.role,
                              elementLabel: hit.label, elementSubrole: hit.subrole, app: hit.app))
         pendingText = ""
         pendingHit = nil
+        pendingSecure = false
     }
 
     private func append(_ event: RecordedEvent) {
-        guard events.count < Self.maxEvents else { return }
+        guard events.count < Self.maxEvents else {
+            // Cap reached: stop cleanly instead of silently dropping the
+            // rest of the showing (the review sheet must not look complete).
+            isRecording = false
+            return
+        }
         events.append(event)
     }
 
@@ -138,7 +150,13 @@ public final class Recorder {
             if input.keyCode == 53 { return false }
             if let typedText, !typedText.isEmpty {
                 if pendingHit == nil { pendingHit = hit }
-                pendingText += typedText
+                if hit?.secure == true || pendingHit?.secure == true {
+                    // Secure field: remember that typing happened, never the
+                    // characters themselves.
+                    pendingSecure = true
+                } else if !pendingSecure {
+                    pendingText += typedText
+                }
                 return true
             }
             flushText()

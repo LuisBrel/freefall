@@ -385,7 +385,7 @@ class Session:
         # polling cannot start (or report) the same moment twice.
         self.schedules = ()
         self.scheduled_last = {}
-        self.scheduled_task = {}  # routine key -> task id of its scheduled run
+        self.scheduled_tasks = set()  # task ids of scheduled runs (origin "scheduled")
         self.unattended = False  # True while a scheduled run owns the turn
         # Wall clock for schedules; tests replace it with a fixed datetime.
         self.wall_now = lambda: datetime.now().astimezone()
@@ -863,6 +863,18 @@ class Session:
                 # A schedule for a routine that vanished is dropped with it.
                 keep = set(catalog)
                 self.scheduled_last = {k: v for k, v in self.scheduled_last.items() if k in keep}
+                # Seed consumed moments: the app's persisted last_run wins;
+                # a schedule first seen by this session seeds to now, so
+                # moments before this session existed neither re-fire on
+                # reconnect nor report false "missed" at startup.
+                seeded_now = self.wall_now()
+                for schedule in self.schedules:
+                    current = self.scheduled_last.get(schedule.routine)
+                    seeded = schedule.last_run
+                    if seeded is not None and (current is None or seeded > current):
+                        self.scheduled_last[schedule.routine] = seeded
+                    elif current is None:
+                        self.scheduled_last[schedule.routine] = seeded_now
                 self._ensure_schedule_ticker()
             case "schedules.check":
                 # The app's timer nudging the brain (#140): run the same due
@@ -946,11 +958,7 @@ class Session:
             # "user": typed, spoken or re-activated in the app. The app's
             # memory keeps only these, never a task the model added.
             # "scheduled": a routine the scheduler found due (#140).
-            origin="scheduled"
-            if t.id in self.scheduled_task.values()
-            else "user"
-            if t.id in self.user_tasks
-            else "model",
+            origin="scheduled" if t.id in self.scheduled_tasks else "user" if t.id in self.user_tasks else "model",
         )
 
     def describe_mcp(self, t):
@@ -1134,8 +1142,14 @@ class Session:
             raise ValueError("empty task")
         self.validate_mode(mode or self.mode)
         routine = None
+        # Unattended is per-run, set here unconditionally: a scheduled run
+        # owns the turn; any interactive start clears it (plan() also
+        # clears it in finally, so a cancelled turn cannot leak it).
+        self.unattended = bool(scheduled)
         if scheduled:
-            if mode == "guide" or (mode or self.mode) == "guide":
+            # The session's own mode decides: a forced dry-run for a first
+            # run must not bypass the Guide block when the session is Guide.
+            if mode == "guide" or self.mode == "guide":
                 raise ValueError("a scheduled routine cannot run in Guide mode")
             routine = self.routines.get(routine_name) if routine_name else routines.match(self.routines, text)
             if routine is None:
@@ -1184,8 +1198,7 @@ class Session:
         if not routine and user and self.private_capture and "routines" in self.capabilities and not b.cfg.guide:
             b.recording = Recording(t.title, self.target_app)
         if scheduled:
-            self.scheduled_task[routine_name or routines._key(text.removeprefix("run ").strip())] = t.id
-            self.unattended = True
+            self.scheduled_tasks.add(t.id)
         self.job = asyncio.create_task(self.plan(b, t, routine))
         return self.describe(t)
 
@@ -1271,10 +1284,14 @@ class Session:
         - Guide never runs a schedule, and a busy turn defers the run to
           the next check inside the grace window (then it is missed).
         """
+        if self.mode == "guide":
+            return []  # Guide never runs a schedule; consume nothing, report nothing
         now = now or self.wall_now()
         started = []
         for schedule in missed_routines(self.schedules, now, self.scheduled_last):
-            moment = schedule._moment(now.date(), now.tzinfo)
+            moment = schedule.due_moment(now)
+            if moment is None:
+                continue
             self.scheduled_last[schedule.routine] = moment
             await self.emit(
                 "error",
@@ -1286,7 +1303,9 @@ class Session:
         for schedule in due_routines(self.schedules, now, self.scheduled_last):
             if self.turn_busy() or not self._awake_unlocked():
                 continue  # inside grace: a later check starts it, or reports it missed
-            moment = schedule._moment(now.date(), now.tzinfo)
+            moment = schedule.due_moment(now)
+            if moment is None:
+                continue
             self.scheduled_last[schedule.routine] = moment
             mode = "dry-run" if schedule.first_run_dry_run else None
             try:
@@ -1420,9 +1439,13 @@ class Session:
             await self.emit("error", code=acting_code(exc), message=str(exc))
         except Exception as exc:
             await self.task_crashed(t, exc)
+        finally:
+            # Even when CancelledError re-raises above: a cancelled
+            # scheduled turn must not leave unattended timeouts armed for
+            # the next interactive task.
+            self.unattended = False
         self.tasks.done(t.id)
         self.current = None
-        self.unattended = False
         await self.publish_tasks(t.id, candidate)
         await self.label("Listening")
 
@@ -1800,8 +1823,10 @@ class Session:
                 self.current = None
         finally:
             # Never leave the session busy for good, even when the caller is
-            # cancelled while waiting.
+            # cancelled while waiting. unattended too: a job cancelled before
+            # plan() ever ran never reaches plan's finally.
             self.stopping = False
+            self.unattended = False
         if notify:
             await self.label("Paused")
             await self.publish_tasks()

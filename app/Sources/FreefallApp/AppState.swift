@@ -1691,8 +1691,16 @@ final class AppState: ObservableObject {
     func taskUpdated(_ t: TaskUpdated) {
         // A scheduled run that finished done clears its schedule's
         // dry-run-first flag (#140): the user approved that first plan.
-        if t.origin == "scheduled", t.state == "done" {
-            routineStore.markFirstRunDone(routine: Self.scheduledRoutineName(title: t.title, in: routineStore))
+        // Any terminal scheduled state stamps last_run (the moment is
+        // consumed), so a reconnect inside grace cannot re-run it.
+        if t.origin == "scheduled" {
+            let routine = Self.scheduledRoutineName(title: t.title, in: routineStore)
+            if t.state == "done" {
+                routineStore.markFirstRunDone(routine: routine)
+            }
+            if t.state == "done" || t.state == "failed" || t.state == "stopped" {
+                routineStore.markLastRun(routine: routine, iso8601: ISO8601DateFormatter().string(from: Date()))
+            }
             sendRoutines()
         }
         TaskBook.update(t, session: brainSession, mode: effectiveMode.rawValue, in: &tasks)

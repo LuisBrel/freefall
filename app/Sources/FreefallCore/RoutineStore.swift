@@ -91,6 +91,18 @@ public final class RoutineStore {
         try? save()
     }
 
+    /// Stamp the consumed moment (ISO-8601) after a scheduled run fired or
+    /// was reported, so reconnects cannot re-run it within grace.
+    public func markLastRun(routine: String, iso8601: String) {
+        let key = Self.key(routine)
+        var changed = false
+        for i in contents.schedules.indices where Self.key(contents.schedules[i].routine) == key {
+            contents.schedules[i].last_run = iso8601
+            changed = true
+        }
+        if changed { try? save() }
+    }
+
     /// Clear the dry-run-first flag after an approved first scheduled run
     /// completed. Called by the app when a scheduled task finishes done.
     public func markFirstRunDone(routine: String) {
