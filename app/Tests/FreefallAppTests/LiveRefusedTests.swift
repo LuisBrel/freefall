@@ -52,6 +52,23 @@ import Testing
         #expect(!said.full.contains("turn off") && !said.full.contains("choose Cloud"))
     }
 
+    /// The refusal reason stays on the Live row (liveDetail) after the pill
+    /// clears, so the switch does not read as broken; changing the blocking
+    /// setting clears it.
+    @Test func refusalReasonStaysOnTheLiveRowUntilTheSettingChanges() {
+        let state = onboardingState()
+        state.speechModel = "parakeet:v3"
+        state.voiceLocal = true
+        state.setLive(true)
+        #expect(!state.live)
+        #expect(state.liveDetail == "Parakeet v3 is picked: Live is off")
+        state.speechModel = ""  // cloud STT picked: no longer blocked by the model
+        #expect(state.liveDetail == nil)
+        state.voiceLocal = false
+        state.setLive(true)  // now only the disclosure stands in the way
+        #expect(state.liveDetail == nil)
+    }
+
     @Test func onboardingSaysASpeechModelKeepsLiveOff() {
         let state = onboardingState()
         #expect(!OnboardingView(state: state, flow: .walked(to: .voice)).speechNote.contains("Live"))

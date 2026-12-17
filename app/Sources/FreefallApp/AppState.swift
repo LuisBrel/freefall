@@ -276,7 +276,7 @@ final class AppState: ObservableObject {
     /// The popover's "Download…" on the update note (set by the app delegate).
     var openUpdate: () -> Void = {}
     /// "Voice stays on this Mac": speech-to-text on a local Whisper server (README: Voice that stays on your Mac).
-    @Published var voiceLocal: Bool { didSet { defaults.set(voiceLocal, forKey: "voiceLocal") } }
+    @Published var voiceLocal: Bool { didSet { defaults.set(voiceLocal, forKey: "voiceLocal"); if !live { liveDetail = nil } } }
     /// Spoken language, ISO 639-1 ("" = detect).
     @Published var voiceLanguage: String { didSet { defaults.set(voiceLanguage, forKey: "voiceLanguage") } }
     /// How much pointer motion counts as "you took control" in Drive and Dry-run.
@@ -373,6 +373,7 @@ final class AppState: ObservableObject {
         didSet {
             guard speechModel != oldValue else { return }
             defaults.set(speechModel, forKey: "speechModel")
+            if !live { liveDetail = nil }  // the blocking choice changed: clear the refusal reason
             if !speechModel.isEmpty && live { endLive(notify: true) }
             brainSettingsChanged()
         }
@@ -1373,9 +1374,14 @@ final class AppState: ObservableObject {
         // this Mac (the brain refuses it too), before asking for any consent.
         if voiceKeptLocal || voiceStaysLocal {
             wantsLive = false
-            notify(.liveRefused(model: LocalSpeechModel.named(speechModel), whisperServer: voiceLocal), state: .error)
+            let notice = CompanionNotice.liveRefused(model: LocalSpeechModel.named(speechModel), whisperServer: voiceLocal)
+            // Keep the reason on the Live row after the pill clears, so the
+            // switch does not look broken: it stays off, and says why.
+            liveDetail = notice.short
+            notify(notice, state: .error)
             return
         }
+        liveDetail = nil  // a fresh attempt clears the last refusal reason
         // The Live model's company must be in what the user accepted; if it
         // is new, ask first (accepting turns Live on). No audio or frame before.
         guard consent.covers(recipients(includeLive: true)) else {
