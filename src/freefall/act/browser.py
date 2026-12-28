@@ -349,7 +349,8 @@ class DevToolsClient:
         call_id = self._next_id
         await ws.send(json.dumps({"id": call_id, "method": method, "params": params or {}}))
         while True:
-            raw = await asyncio.wait_for(ws.recv(), timeout=self.timeout)
+            async with asyncio.timeout(self.timeout):
+                raw = await ws.recv()
             try:
                 message = json.loads(raw)
             except (ValueError, TypeError) as exc:
