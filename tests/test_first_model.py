@@ -139,10 +139,10 @@ def test_a_brain_started_without_a_provider_never_picks_a_company(no_keys, empty
     monkeypatch.setattr(cli, "load_config", lambda path, overrides: load_config(empty_config, overrides))
     seen = []
 
-    async def fake_serve(host, port, cfg, on_ready=None):
+    async def fake_serve(host, port, cfg, on_listening=None, allow_remote=False):
         seen.append(cfg.provider)
-        if on_ready is not None:
-            on_ready()  # the real serve calls it once both sockets are bound
+        if on_listening is not None:  # the real serve says so once the port is bound
+            on_listening()
 
     async def fake_run(args, cfg):
         seen.append(cfg.provider)

@@ -26,7 +26,10 @@ def test_reasoning_effort_values_are_validated(tmp_path, monkeypatch):
         cfg = load_config(path)
         assert cfg.reasoning_effort == ok
     for bad in ("x-high", "ultra", "123", "medium!"):
-        path = write(tmp_path, f'reasoning_effort = "{bad}"\n')
+        path = write(tmp_path, f'provider = "openai:gpt-5"\nreasoning_effort = "{bad}"\n')
+        with pytest.raises(ValueError):
+            load_config(path)
+        path = write(tmp_path, f'reasoning_effort_high = "{bad}"\n')
         with pytest.raises(ValueError):
             load_config(path)
     # Case/whitespace normalize at load, matching payload-time handling.
@@ -72,6 +75,17 @@ def test_boolean_for_an_integer_field_is_rejected(tmp_path):
     # bool is an int subclass, but max_turns = true is a mistake, not 1.
     with pytest.raises(ValueError, match="max_turns"):
         load_config(write(tmp_path, "max_turns = true\n"))
+
+
+@pytest.mark.parametrize("value", ["nan", "+inf", "-inf", "1e999", "9" * 400])
+def test_float_settings_must_be_finite(tmp_path, value):
+    with pytest.raises(ConfigError, match="max_seconds.*finite"):
+        load_config(write(tmp_path, f"max_seconds = {value}\n"))
+
+
+def test_finite_override_replaces_nonfinite_file_value(tmp_path):
+    path = write(tmp_path, "max_seconds = nan\n")
+    assert load_config(path, {"max_seconds": 30}).max_seconds == 30.0
 
 
 def test_integer_is_accepted_for_a_float_field(tmp_path):
